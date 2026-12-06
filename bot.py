@@ -50,9 +50,10 @@ MAX_CHARS = 3000      # bir marta yuboriladigan eng ko'p belgi
 COOLDOWN_SEC = 3      # bir foydalanuvchi uchun urinishlar orasidagi pauza
 MAX_PARALLEL = 3      # bir vaqtda nechta ovoz yaratiladi
 
-VOICES: dict[str, tuple[str, str]] = {
-    "sardor": ("uz-UZ-SardorNeural", "👨 Erkak — Sardor"),
-    "madina": ("uz-UZ-MadinaNeural", "👩 Ayol — Madina"),
+VOICES: dict[str, tuple[str, str, str]] = {
+    # key: (o'zbekcha ovoz, ruscha ovoz, tugma yozuvi)
+    "sardor": ("uz-UZ-SardorNeural", "ru-RU-DmitryNeural", "👨 Erkak — Sardor"),
+    "madina": ("uz-UZ-MadinaNeural", "ru-RU-SvetlanaNeural", "👩 Ayol — Madina"),
 }
 DEFAULT_VOICE = "sardor"
 DEFAULT_RATE = "+0%"
@@ -191,6 +192,7 @@ TEXT_START = (
     "/ton — ovoz tonini sozlash\n"
     "/yordam — yordam\n\n"
     "Fayl yuborish: .txt, .docx, .pdf fayllarni ham qabul qilaman.\n\n"
+    "Rus tilidagi matnni ham o'qiy olaman (ovoz avtomatik moslashadi).\n\n"
     "Bot mutlaqo bepul — hech qanday to'lov yoki kalit kerak emas."
 )
 
@@ -201,7 +203,8 @@ TEXT_HELP = (
     "3. Ovozni almashtirish: /ovoz\n"
     "4. Tezlikni sozlash: /tezlik\n"
     "5. Tonni sozlash: /ton\n"
-    "6. Fayl yuborish: .txt, .docx, .pdf\n\n"
+    "6. Fayl yuborish: .txt, .docx, .pdf\n"
+    "7. Ruscha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
     "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
@@ -213,9 +216,24 @@ TEXT_HELP = (
 def voice_keyboard() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton(text=label, callback_data=f"voice:{key}")]
-        for key, (_code, label) in VOICES.items()
+        for key, (_uz, _ru, label) in VOICES.items()
     ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def pick_voice_code(voice_key: str, text: str) -> str:
+    """Matn kirill bo'lsa rus ovozini, aks holda o'zbek ovozini tanlaydi.
+
+    Edge TTS o'zbek ovozi kirill (rus) matnini o'qiy olmaydi — bo'sh audio
+    qaytaradi. Shuning uchun skriptga qarab ovoz avtomatik almashtiriladi.
+    """
+    uz_code, ru_code, _label = VOICES[voice_key]
+    letters = [ch for ch in text if ch.isalpha()]
+    if letters:
+        cyr = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
+        if cyr / len(letters) > 0.5:
+            return ru_code
+    return uz_code
 
 
 def rate_keyboard() -> InlineKeyboardMarkup:
@@ -253,13 +271,18 @@ def _sanitize_text(text: str) -> str:
 
 
 async def synthesize(text: str, voice: str, rate: str = DEFAULT_RATE, pitch: str = DEFAULT_PITCH) -> Path:
-    """Matnni mp3 faylga aylantiradi (NoAudioReceived bo'lsa qayta urinadi)."""
+    """Matnni mp3 faylga aylantiradi.
+
+    Edge TTS vaqt-vaqti bilan ulanishni uzadi yoki bo'sh audio qaytaradi
+    (NoAudioReceived / ConnectionClosedBeforeAudio). Shuning uchun bir necha
+    marta qayta urinamiz.
+    """
     last_exc: Exception | None = None
-    for attempt in range(2):
+    for attempt in range(3):
         out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
         try:
             communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-            await communicate.save(str(out))
+            await asyncio.wait_for(communicate.save(str(out)), timeout=45)
             if not out.exists() or out.stat().st_size < 800:
                 out.unlink(missing_ok=True)
                 raise RuntimeError("Ovoz fayli bo'sh keldi")
@@ -267,8 +290,8 @@ async def synthesize(text: str, voice: str, rate: str = DEFAULT_RATE, pitch: str
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             cleanup(out)
-            if attempt == 0:
-                await asyncio.sleep(0.5)
+            if attempt < 2:
+                await asyncio.sleep(0.8 * (attempt + 1))
     if last_exc is not None:
         raise last_exc
     raise RuntimeError("Ovoz yaratilmadi")
@@ -382,7 +405,7 @@ async def cmd_voice(message: Message) -> None:
     uid = message.from_user.id
     voice_key, _rate, _pitch = get_prefs(uid)
     await message.answer(
-        f"Hozirgi ovoz: <b>{VOICES[voice_key][1]}</b>\n\nBoshqa ovozni tanlang:",
+        f"Hozirgi ovoz: <b>{VOICES[voice_key][2]}</b>\n\nBoshqa ovozni tanlang:",
         reply_markup=voice_keyboard(),
     )
 
@@ -421,7 +444,7 @@ async def on_voice_pick(callback: CallbackQuery) -> None:
     await db_save(uid, voice=key)
     await callback.answer("Ovoz almashtirildi ✅")
     await callback.message.edit_text(
-        f"Tanlangan ovoz: <b>{VOICES[key][1]}</b>\n\nEndi matn yuboring — shu ovozda o'qib beraman."
+        f"Tanlangan ovoz: <b>{VOICES[key][2]}</b>\n\nEndi matn yuboring — shu ovozda o'qib beraman."
     )
 
 
@@ -481,7 +504,6 @@ async def process_text(message: Message, text: str) -> None:
     last_request[user_id] = now
 
     voice_key, rate, pitch = get_prefs(user_id)
-    voice_code = VOICES[voice_key][0]
 
     chunks = split_chunks(text, MAX_CHARS)
     total = len(chunks)
@@ -492,6 +514,7 @@ async def process_text(message: Message, text: str) -> None:
         mp3: Path | None = None
         ogg: Path | None = None
         prefix = f"({i}/{total})" if total > 1 else ""
+        voice_code = pick_voice_code(voice_key, chunk)
         try:
             async with slot:
                 await message.bot.send_chat_action(message.chat.id, ChatAction.RECORD_VOICE)
