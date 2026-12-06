@@ -236,15 +236,42 @@ def get_prefs(user_id: int) -> tuple[str, str, str]:
     return user_voice[user_id], user_rate[user_id], user_pitch[user_id]
 
 
+import re as _re
+
+
+def _sanitize_text(text: str) -> str:
+    """Edge TTS notanish belgilarni (emoji va boshqalar) olib tashlaydi."""
+    # emoji va boshqa symbol diapazonlarini olib tashlash
+    text = _re.sub(
+        r"[\U0001F300-\U0001FAFF\U00002600-\U000027BF\U0000FE00-\U0000FE0F\U0000200D]",
+        "",
+        text,
+    )
+    # ortiqcha bo'shliqlarni birlashtirish
+    text = _re.sub(r"\s+", " ", text).strip()
+    return text
+
+
 async def synthesize(text: str, voice: str, rate: str = DEFAULT_RATE, pitch: str = DEFAULT_PITCH) -> Path:
-    """Matnni mp3 faylga aylantiradi."""
-    out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
-    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-    await communicate.save(str(out))
-    if not out.exists() or out.stat().st_size < 800:
-        out.unlink(missing_ok=True)
-        raise RuntimeError("Ovoz fayli bo'sh keldi")
-    return out
+    """Matnni mp3 faylga aylantiradi (NoAudioReceived bo'lsa qayta urinadi)."""
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
+        try:
+            communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+            await communicate.save(str(out))
+            if not out.exists() or out.stat().st_size < 800:
+                out.unlink(missing_ok=True)
+                raise RuntimeError("Ovoz fayli bo'sh keldi")
+            return out
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            cleanup(out)
+            if attempt == 0:
+                await asyncio.sleep(0.5)
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Ovoz yaratilmadi")
 
 
 async def to_voice_note(src: Path) -> Path | None:
@@ -434,7 +461,7 @@ async def on_pitch_pick(callback: CallbackQuery) -> None:
 
 async def process_text(message: Message, text: str) -> None:
     user_id = message.from_user.id
-    text = (text or "").strip()
+    text = _sanitize_text((text or "").strip())
 
     if len(text) < 2:
         await message.reply("Iltimos, ovozga aylantirish uchun matn yozing 🙂")
@@ -486,7 +513,7 @@ async def process_text(message: Message, text: str) -> None:
         except asyncio.TimeoutError:
             await message.reply(f"Ovoz yaratish cho'zilib ketdi. {prefix}".strip())
         except Exception as exc:  # noqa: BLE001 — foydalanuvchiga xato ko'rsatamiz
-            log.exception("TTS xatosi user=%s", user_id)
+            log.exception("TTS xatosi user=%s text=%r", user_id, chunk[:80])
             await message.reply(
                 f"Ovoz yaratishda xato yuz berdi 😔\n{prefix}".strip()
             )
