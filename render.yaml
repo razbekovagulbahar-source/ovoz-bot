@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: ovoz-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: BOT_TOKEN
+        sync: false # Render panelida o'zingiz kiritasiz
+      - key: MODE
+        value: webhook

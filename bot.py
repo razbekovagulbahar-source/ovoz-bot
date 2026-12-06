@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Ovoz Bot — matnni ovozga (nutqqa) aylantiruvchi BEPUL Telegram bot.
+
+Ovoz Microsoft Edge TTS (edge-tts) orqali yaratiladi:
+API kalit kerak emas, to'lov yo'q, o'zbek tili qo'llab-quvvatlanadi.
+
+Faqat serverda (webhook rejimida) ishlaydi: Telegram update'larni botning
+HTTPS manziliga yuboradi. Manzil WEBHOOK_URL yoki hostingning o'z
+muhit o'zgaruvchisidan (RENDER_EXTERNAL_URL / RAILWAY_PUBLIC_DOMAIN) olinadi.
+GET / manzili health-check uchun javob beradi.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+import os
+import shutil
+import signal
+import sqlite3
+import time
+from pathlib import Path
+
+import edge_tts
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
+from aiohttp import web
+from aiogram.enums import ChatAction
+from aiogram.filters import Command, CommandStart
+from aiogram.types import (
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
+from dotenv import load_dotenv
+
+load_dotenv()
+
+# ------------------------------------------------------------------ sozlamalar
+
+BASE_DIR = Path(__file__).resolve().parent
+TMP_DIR = BASE_DIR / "tmp_audio"
+TMP_DIR.mkdir(exist_ok=True)
+
+MAX_CHARS = 3000      # bir marta yuboriladigan eng ko'p belgi
+COOLDOWN_SEC = 3      # bir foydalanuvchi uchun urinishlar orasidagi pauza
+MAX_PARALLEL = 3      # bir vaqtda nechta ovoz yaratiladi
+
+VOICES: dict[str, tuple[str, str]] = {
+    "sardor": ("uz-UZ-SardorNeural", "👨 Erkak — Sardor"),
+    "madina": ("uz-UZ-MadinaNeural", "👩 Ayol — Madina"),
+}
+DEFAULT_VOICE = "sardor"
+DEFAULT_RATE = "+0%"
+DEFAULT_PITCH = "+0Hz"
+
+RATES: dict[str, str] = {
+    "-25%": "🐢 Sekin",
+    "+0%": "🚶 Normal",
+    "+25%": "🏃 Tez",
+    "+50%": "🚀 Juda tez",
+}
+
+PITCHES: dict[str, str] = {
+    "-5Hz": "⬇️ Past",
+    "+0Hz": "➡️ Normal",
+    "+5Hz": "⬆️ Balan",
+}
+
+# ------------------------------------------------- server (webhook) sozlamalari
+
+WEBHOOK_PATH = (os.getenv("WEBHOOK_PATH") or "/webhook").strip()
+WEBHOOK_SECRET = (os.getenv("WEBHOOK_SECRET") or "").strip()
+HOST = (os.getenv("HOST") or "0.0.0.0").strip()
+
+
+def _port() -> int:
+    try:
+        return int(os.getenv("PORT") or "8080")
+    except ValueError:
+        return 8080
+
+
+PORT = _port()
+
+
+def _detect_webhook_url() -> str:
+    """Serverlarning o'z muhit o'zgaruvchilaridan HTTPS manzilni topadi."""
+    for name in ("WEBHOOK_URL", "RENDER_EXTERNAL_URL"):
+        value = (os.getenv(name) or "").strip()
+        if value:
+            return value.rstrip("/")
+    domain = (os.getenv("RAILWAY_PUBLIC_DOMAIN") or "").strip()
+    if domain:
+        return f"https://{domain.strip('/')}"
+    return ""
+
+
+def resolve_webhook_url() -> str:
+    """Botning tashqi HTTPS manzili (bo'lmasa bo'sh satr)."""
+    return _detect_webhook_url()
+
+def _find_ffmpeg() -> str | None:
+    """Tizimdagi ffmpeg yoki pip bilan o'rnatilgan (imageio-ffmpeg) nusxasi."""
+    system = shutil.which("ffmpeg")
+    if system:
+        return system
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:  # noqa: BLE001 — ixtiyoriy bog'liqlik
+        return None
+
+
+# ffmpeg bo'lsa mp3 -> ogg/opus qilinadi va bot "ovozli xabar" yuboradi.
+FFMPEG = _find_ffmpeg()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
+)
+log = logging.getLogger("ovoz-bot")
+
+router = Router()
+
+# --------------------------------------------------------- persistent prefs (SQLite)
+DB_PATH = BASE_DIR / "bot_data.db"
+
+
+def _db_exec(sql: str, params: tuple = ()) -> list | None:
+    conn = sqlite3.connect(DB_PATH)
+    try:
+        cur = conn.execute(sql, params)
+        conn.commit()
+        if cur.description:
+            return cur.fetchall()
+        return None
+    finally:
+        conn.close()
+
+
+async def db_init() -> None:
+    await asyncio.to_thread(
+        _db_exec,
+        "CREATE TABLE IF NOT EXISTS user_prefs ("
+        "user_id INTEGER PRIMARY KEY, voice TEXT, rate TEXT, pitch TEXT)",
+    )
+
+
+async def load_all_prefs() -> None:
+    rows = await asyncio.to_thread(_db_exec, "SELECT user_id, voice, rate, pitch FROM user_prefs")
+    for uid, v, r, p in (rows or []):
+        user_voice[uid] = v or DEFAULT_VOICE
+        user_rate[uid] = r or DEFAULT_RATE
+        user_pitch[uid] = p or DEFAULT_PITCH
+
+
+async def db_save(user_id: int, voice: str | None = None, rate: str | None = None, pitch: str | None = None) -> None:
+    await asyncio.to_thread(
+        _db_exec,
+        "INSERT INTO user_prefs (user_id, voice, rate, pitch) VALUES (?,?,?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET "
+        "voice=COALESCE(?, voice), rate=COALESCE(?, rate), pitch=COALESCE(?, pitch)",
+        (user_id, voice, rate, pitch, voice, rate, pitch),
+    )
+
+
+# in-memory cache (backed by SQLite)
+user_voice: dict[int, str] = {}
+user_rate: dict[int, str] = {}
+user_pitch: dict[int, str] = {}
+last_request: dict[int, float] = {}
+slot = asyncio.Semaphore(MAX_PARALLEL)
+
+
+# ------------------------------------------------------------------ yordamchi
+
+TEXT_START = (
+    "<b>Salom! Men Ovoz Botman</b> 🎙\n\n"
+    "Menga <b>istalgan matnni</b> yozib yuboring — men uni o'zbek tilida ovozga "
+    "aylantirib, ovozli xabar qilib qaytaraman.\n\n"
+    "Misol uchun: <i>Assalomu alaykum! Bugun havo juda issiq.</i>\n\n"
+    "Buyruqlar:\n"
+    "/ovoz — ovozni tanlash (erkak / ayol)\n"
+    "/tezlik — ovoz tezligini sozlash\n"
+    "/ton — ovoz tonini sozlash\n"
+    "/yordam — yordam\n\n"
+    "Fayl yuborish: .txt, .docx, .pdf fayllarni ham qabul qilaman.\n\n"
+    "Bot mutlaqo bepul — hech qanday to'lov yoki kalit kerak emas."
+)
+
+TEXT_HELP = (
+    "<b>Qanday ishlataman?</b>\n\n"
+    "1. Shunchaki matn yuboring — javoban ovoz keladi.\n"
+    f"2. Matn uzunligi {MAX_CHARS} belgidan oshsa, avtomatik bo'lib yuboriladi.\n"
+    "3. Ovozni almashtirish: /ovoz\n"
+    "4. Tezlikni sozlash: /tezlik\n"
+    "5. Tonni sozlash: /ton\n"
+    "6. Fayl yuborish: .txt, .docx, .pdf\n\n"
+    "<b>Nima qila olmayman?</b>\n"
+    "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
+    "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
+    "Ovoz Microsoft Edge TTS xizmatida yaratiladi, shuning uchun internet uzilsa "
+    "xato berishi mumkin — bir oz kutib qayta yuboring."
+)
+
+
+def voice_keyboard() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=label, callback_data=f"voice:{key}")]
+        for key, (_code, label) in VOICES.items()
+    ]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def rate_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"rate:{val}")] for val, label in RATES.items()]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def pitch_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"pitch:{val}")] for val, label in PITCHES.items()]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_prefs(user_id: int) -> tuple[str, str, str]:
+    if user_id not in user_voice:
+        user_voice[user_id] = DEFAULT_VOICE
+        user_rate[user_id] = DEFAULT_RATE
+        user_pitch[user_id] = DEFAULT_PITCH
+    return user_voice[user_id], user_rate[user_id], user_pitch[user_id]
+
+
+async def synthesize(text: str, voice: str, rate: str = DEFAULT_RATE, pitch: str = DEFAULT_PITCH) -> Path:
+    """Matnni mp3 faylga aylantiradi."""
+    out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
+    communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+    await communicate.save(str(out))
+    if not out.exists() or out.stat().st_size < 800:
+        out.unlink(missing_ok=True)
+        raise RuntimeError("Ovoz fayli bo'sh keldi")
+    return out
+
+
+async def to_voice_note(src: Path) -> Path | None:
+    """mp3 -> ogg/opus (Telegram ovozli xabari). ffmpeg bo'lmasa None."""
+    if not FFMPEG:
+        return None
+    dst = src.with_suffix(".ogg")
+    proc = await asyncio.create_subprocess_exec(
+        FFMPEG, "-y", "-i", str(src),
+        "-c:a", "libopus", "-b:a", "48k", "-ar", "48000", "-ac", "1",
+        str(dst),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
+    )
+    await proc.communicate()
+    if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
+        return dst
+    return None
+
+
+def cleanup(*paths: Path | None) -> None:
+    for path in paths:
+        if path is not None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def split_chunks(text: str, max_len: int = MAX_CHARS) -> list[str]:
+    """Matnni jumlalar/so'zlar bo'yicha bo'laklarga ajratadi."""
+    text = text.strip()
+    if not text:
+        return []
+    if len(text) <= max_len:
+        return [text]
+
+    import re
+
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    chunks: list[str] = []
+    current = ""
+    for s in sentences:
+        s = s.strip()
+        if not s:
+            continue
+        if len(current) + len(s) + 1 <= max_len:
+            current = (current + " " + s).strip() if current else s
+        else:
+            if current:
+                chunks.append(current)
+            if len(s) > max_len:
+                words = s.split()
+                cur = ""
+                for w in words:
+                    if len(cur) + len(w) + 1 <= max_len:
+                        cur = (cur + " " + w).strip() if cur else w
+                    else:
+                        if cur:
+                            chunks.append(cur)
+                        cur = w
+                if cur:
+                    chunks.append(cur)
+                current = ""
+            else:
+                current = s
+    if current:
+        chunks.append(current)
+    return chunks or [text]
+
+
+def extract_text_from_file(path: Path, name: str) -> str:
+    name = name.lower()
+    if name.endswith(".txt"):
+        for enc in ("utf-8", "cp1251", "latin-1"):
+            try:
+                return path.read_text(encoding=enc)
+            except UnicodeDecodeError:
+                continue
+        return path.read_text(encoding="utf-8", errors="replace")
+    if name.endswith(".docx"):
+        from docx import Document
+
+        doc = Document(str(path))
+        return "\n".join(p.text for p in doc.paragraphs)
+    if name.endswith(".pdf"):
+        from pypdf import PdfReader
+
+        reader = PdfReader(str(path))
+        return "\n".join((page.extract_text() or "") for page in reader.pages)
+    return ""
+
+
+# ------------------------------------------------------------------ buyruqlar
+
+@router.message(CommandStart())
+async def cmd_start(message: Message) -> None:
+    await message.answer(TEXT_START)
+
+
+@router.message(Command("help", "yordam"))
+async def cmd_help(message: Message) -> None:
+    await message.answer(TEXT_HELP)
+
+
+@router.message(Command("ovoz"))
+async def cmd_voice(message: Message) -> None:
+    uid = message.from_user.id
+    voice_key, _rate, _pitch = get_prefs(uid)
+    await message.answer(
+        f"Hozirgi ovoz: <b>{VOICES[voice_key][1]}</b>\n\nBoshqa ovozni tanlang:",
+        reply_markup=voice_keyboard(),
+    )
+
+
+@router.message(Command("tezlik"))
+async def cmd_rate(message: Message) -> None:
+    uid = message.from_user.id
+    _voice, rate, _pitch = get_prefs(uid)
+    label = RATES.get(rate, rate)
+    await message.answer(
+        f"Hozirgi tezlik: <b>{label}</b>\n\nYangi tezlikni tanlang:",
+        reply_markup=rate_keyboard(),
+    )
+
+
+@router.message(Command("ton"))
+async def cmd_pitch(message: Message) -> None:
+    uid = message.from_user.id
+    _voice, _rate, pitch = get_prefs(uid)
+    label = PITCHES.get(pitch, pitch)
+    await message.answer(
+        f"Hozirgi ton: <b>{label}</b>\n\nYangi tonni tanlang:",
+        reply_markup=pitch_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("voice:"))
+async def on_voice_pick(callback: CallbackQuery) -> None:
+    key = (callback.data or "").split(":", 1)[1]
+    if key not in VOICES:
+        await callback.answer("Bunday ovoz yo'q", show_alert=True)
+        return
+    uid = callback.from_user.id
+    user_voice[uid] = key
+    get_prefs(uid)
+    await db_save(uid, voice=key)
+    await callback.answer("Ovoz almashtirildi ✅")
+    await callback.message.edit_text(
+        f"Tanlangan ovoz: <b>{VOICES[key][1]}</b>\n\nEndi matn yuboring — shu ovozda o'qib beraman."
+    )
+
+
+@router.callback_query(F.data.startswith("rate:"))
+async def on_rate_pick(callback: CallbackQuery) -> None:
+    val = (callback.data or "").split(":", 1)[1]
+    if val not in RATES:
+        await callback.answer("Bunday tezlik yo'q", show_alert=True)
+        return
+    uid = callback.from_user.id
+    user_rate[uid] = val
+    get_prefs(uid)
+    await db_save(uid, rate=val)
+    await callback.answer("Tezlik almashtirildi ✅")
+    await callback.message.edit_text(
+        f"Tanlangan tezlik: <b>{RATES[val]}</b>\n\nEndi matn yuboring."
+    )
+
+
+@router.callback_query(F.data.startswith("pitch:"))
+async def on_pitch_pick(callback: CallbackQuery) -> None:
+    val = (callback.data or "").split(":", 1)[1]
+    if val not in PITCHES:
+        await callback.answer("Bunday ton yo'q", show_alert=True)
+        return
+    uid = callback.from_user.id
+    user_pitch[uid] = val
+    get_prefs(uid)
+    await db_save(uid, pitch=val)
+    await callback.answer("Ton almashtirildi ✅")
+    await callback.message.edit_text(
+        f"Tanlangan ton: <b>{PITCHES[val]}</b>\n\nEndi matn yuboring."
+    )
+
+
+# ------------------------------------------------------------------ asosiy ish
+
+async def process_text(message: Message, text: str) -> None:
+    user_id = message.from_user.id
+    text = (text or "").strip()
+
+    if len(text) < 2:
+        await message.reply("Iltimos, ovozga aylantirish uchun matn yozing 🙂")
+        return
+
+    if len(text) > MAX_CHARS * 5:
+        await message.reply(
+            f"Matn juda uzun ({len(text)} belgi). Iltimos, {MAX_CHARS * 5} belgidan "
+            "qisqaroq qiling."
+        )
+        return
+
+    now = time.monotonic()
+    if now - last_request.get(user_id, 0.0) < COOLDOWN_SEC:
+        await message.reply("Biroz sekinroq 🙂 Oldingi ovoz tugashini kuting.")
+        return
+    last_request[user_id] = now
+
+    voice_key, rate, pitch = get_prefs(user_id)
+    voice_code = VOICES[voice_key][0]
+
+    chunks = split_chunks(text, MAX_CHARS)
+    total = len(chunks)
+    if total > 1:
+        await message.reply(f"Matn {total} qismga bo'lindi — ovozlar ketma-ket yuboriladi.")
+
+    for i, chunk in enumerate(chunks, 1):
+        mp3: Path | None = None
+        ogg: Path | None = None
+        prefix = f"({i}/{total})" if total > 1 else ""
+        try:
+            async with slot:
+                await message.bot.send_chat_action(message.chat.id, ChatAction.RECORD_VOICE)
+                mp3 = await synthesize(chunk, voice_code, rate, pitch)
+                ogg = await to_voice_note(mp3)
+
+            caption = prefix if prefix else None
+            if ogg is not None:
+                await message.reply_voice(FSInputFile(ogg, filename="ovoz.ogg"), caption=caption)
+            else:
+                await message.reply_audio(
+                    FSInputFile(mp3, filename="ovoz.mp3"),
+                    title="Ovoz Bot",
+                    performer="Edge TTS",
+                    caption=caption,
+                )
+            log.info("OK user=%s chunk=%d/%d chars=%d voice=%s", user_id, i, total, len(chunk), voice_code)
+
+        except asyncio.TimeoutError:
+            await message.reply(f"Ovoz yaratish cho'zilib ketdi. {prefix}".strip())
+        except Exception as exc:  # noqa: BLE001 — foydalanuvchiga xato ko'rsatamiz
+            log.exception("TTS xatosi user=%s", user_id)
+            await message.reply(
+                f"Ovoz yaratishda xato yuz berdi 😔\n{prefix}".strip()
+            )
+            log.debug("xato turi: %s", type(exc).__name__)
+        finally:
+            cleanup(mp3, ogg)
+
+
+@router.message(F.text)
+async def on_text(message: Message) -> None:
+    text = (message.text or "").strip()
+
+    if text.startswith("/"):
+        await message.reply("Bunday buyruq yo'q. Buyruqlar ro'yxati: /yordam")
+        return
+
+    await process_text(message, text)
+
+
+@router.message(F.document)
+async def on_document(message: Message) -> None:
+    doc = message.document
+    name = (doc.file_name or "").lower()
+    if not (name.endswith(".txt") or name.endswith(".docx") or name.endswith(".pdf")):
+        await message.reply("Men faqat <b>.txt, .docx, .pdf</b> fayllarni qabul qilaman.")
+        return
+
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    dest = TMP_DIR / f"upload_{time.time_ns()}"
+    try:
+        await message.bot.download(doc, destination=dest)
+        text = await asyncio.to_thread(extract_text_from_file, dest, name)
+    except Exception:  # noqa: BLE001
+        log.exception("Fayl o'qish xatosi")
+        await message.reply("Faylni o'qishda xato yuz berdi 😔")
+        return
+    finally:
+        cleanup(dest)
+
+    if not text or not text.strip():
+        await message.reply("Faylda matn topilmadi.")
+        return
+
+    await process_text(message, text)
+
+
+@router.message()
+async def on_other(message: Message) -> None:
+    await message.reply(
+        "Men faqat <b>matn</b> yoki <b>.txt/.docx/.pdf fayl</b> qabul qilaman ✍️\n"
+        "Matn yozib yuboring yoki /yordam buyrug'ini bosing."
+    )
+
+
+# ------------------------------------------------------------------ ishga tushish
+
+def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Application:
+    """HTTP ilova: Telegram update'lari + health-check (GET /)."""
+    path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
+
+    async def health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "bot": f"@{username}", "mode": "webhook"})
+
+    app = web.Application()
+    SimpleRequestHandler(
+        dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None
+    ).register(app, path=path)
+    setup_application(app, dp, bot=bot)
+    app.router.add_get("/", health)
+    return app
+
+
+async def _wait_for_stop() -> None:
+    """SIGTERM/SIGINT kelguncha kutadi (serverlar shu signal bilan to'xtatadi)."""
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, ValueError, RuntimeError):
+            loop.add_signal_handler(sig, stop.set)
+    await stop.wait()
+
+
+async def _run_webhook(bot: Bot, dp: Dispatcher, base_url: str, allowed: list[str]) -> None:
+    path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
+    full_url = base_url.rstrip("/") + path
+
+    me = await bot.get_me()
+    await bot.set_webhook(
+        full_url,
+        secret_token=WEBHOOK_SECRET or None,
+        allowed_updates=allowed,
+        drop_pending_updates=False,
+    )
+    log.info("Webhook o'rnatildi: %s", full_url)
+
+    runner = web.AppRunner(build_webhook_app(bot, dp, me.username or "bot"), access_log=None)
+    await runner.setup()
+    await web.TCPSite(runner, HOST, PORT).start()
+    log.info("Server %s:%s da tinglayapti (bot: @%s)", HOST, PORT, me.username)
+
+    try:
+        await _wait_for_stop()
+    finally:
+        await runner.cleanup()
+        log.info("HTTP server to'xtatildi")
+
+
+async def main() -> None:
+    token = (os.getenv("BOT_TOKEN") or "").strip()
+    if not token:
+        log.error(
+            "BOT_TOKEN topilmadi!\n"
+            "1) @BotFather dan token oling.\n"
+            "2) Loyiha papkasida .env fayl yarating.\n"
+            "3) Ichiga shu qatorni yozing: BOT_TOKEN=123456:ABC...\n"
+            "4) Qaytadan ishga tushiring."
+        )
+        raise SystemExit(1)
+
+    base_url = resolve_webhook_url()
+    if not base_url:
+        log.error(
+            "Bot faqat serverda ishlaydi, lekin umumiy HTTPS manzil topilmadi.\n"
+            "Yechim: WEBHOOK_URL=https://sizning-domen.uz qo'shing.\n"
+            "Render/Railway'da bu manzil avtomatik beriladi "
+            "(RENDER_EXTERNAL_URL / RAILWAY_PUBLIC_DOMAIN) — Railway'da\n"
+            "Settings → Networking → Generate Domain qiling."
+        )
+        raise SystemExit(1)
+
+    # eski vaqtinchalik fayllarni tozalash
+    for old in TMP_DIR.glob("tts_*"):
+        try:
+            if time.time() - old.stat().st_mtime > 3600:
+                old.unlink()
+        except OSError:
+            pass
+
+    await db_init()
+    await load_all_prefs()
+
+    bot = Bot(token=token, default=DefaultBotProperties(parse_mode="HTML"))
+    dp = Dispatcher()
+    dp.include_router(router)
+    allowed = dp.resolve_used_update_types()
+
+    log.info("Rejim: webhook | ffmpeg: %s", FFMPEG or "yo'q (audio fayl yuboriladi)")
+
+    try:
+        await _run_webhook(bot, dp, base_url, allowed)
+    finally:
+        await bot.session.close()
+        log.info("Bot to'xtatildi")
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        print("\nTo'xtatildi.")

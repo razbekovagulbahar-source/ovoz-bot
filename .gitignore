@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+.github_token.txt
+tmp_audio/
+bot_data.db
