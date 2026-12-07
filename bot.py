@@ -69,9 +69,19 @@ CYRILLIC_FALLBACKS: dict[str, tuple[str, ...]] = {
 # Rus matn uchun ovozlar. ru-RU-* ovozlari Microsoft tomonida yopilgan
 # (ConnectionClosedBeforeAudio), shu sabab "multilingual" neyron ovozlar
 # ishlatiladi — ular ruschani ona tili talaffuzida o'qiydi.
+# Tartib muhim: birinchisi eng tabiiy. Brian/Emma — yangi avlod modellari,
+# Andrew/Ava'ga qaraganda ancha jonli va barqaror o'qiydi.
 RUSSIAN_VOICES: dict[str, tuple[str, ...]] = {
-    "sardor": ("en-US-AndrewMultilingualNeural", "en-US-BrianMultilingualNeural"),
-    "madina": ("en-US-AvaMultilingualNeural", "en-US-EmmaMultilingualNeural"),
+    "sardor": (
+        "en-US-BrianMultilingualNeural",
+        "en-US-AndrewMultilingualNeural",
+        "en-AU-WilliamMultilingualNeural",
+    ),
+    "madina": (
+        "en-US-EmmaMultilingualNeural",
+        "en-US-AvaMultilingualNeural",
+        "pt-BR-ThalitaMultilingualNeural",
+    ),
 }
 # Qozoq/o'zbek kirill yozuviga xos harflar. Ular bo'lmasa kirill matn rus
 # matni deb hisoblanadi.
@@ -437,6 +447,26 @@ def pick_voice_codes(voice_key: str, text: str, lang_pref: str = DEFAULT_LANG) -
     return [uz_code]
 
 
+def _clamp_percent(value: str, limit: int) -> str:
+    """Tezlikni ±limit% ichida ushlaydi (juda tez o'qish sun'iy eshitiladi)."""
+    m = _re.fullmatch(r"\s*([+-]?)(\d+)\s*%\s*", value or "")
+    if not m:
+        return value
+    sign, num = m.groups()
+    n = int(num) * (-1 if sign == "-" else 1 if sign == "+" else 1)
+    return f"{max(-limit, min(limit, n)):+d}%"
+
+
+def _clamp_hz(value: str, limit: int) -> str:
+    """Tonni ±limit Hz ichida ushlaydi (baland/past ton robotga o'xshatadi)."""
+    m = _re.fullmatch(r"\s*([+-]?)(\d+)\s*Hz\s*", value or "")
+    if not m:
+        return value
+    sign, num = m.groups()
+    n = int(num) * (-1 if sign == "-" else 1)
+    return f"{max(-limit, min(limit, n)):+d}Hz"
+
+
 def prosody_for(kind: str, rate: str, pitch: str) -> tuple[str, str]:
     """Ovozga mos tezlik va tonni qaytaradi.
 
@@ -446,6 +476,9 @@ def prosody_for(kind: str, rate: str, pitch: str) -> tuple[str, str]:
     """
     if kind == "en":
         return DEFAULT_RATE, DEFAULT_PITCH
+    if kind == "ru":
+        # ruscha tabiiy ohang: chegaradan chiqqan tezlik/ton robotga o'xshatadi
+        return _clamp_percent(rate, 15), _clamp_hz(pitch, 10)
     return rate, pitch
 
 
@@ -535,8 +568,21 @@ def _install_ssml_lang_patch() -> bool:
     def patched(tc, escaped_text):  # noqa: ANN001, ANN201 — edge-tts internallari
         ssml = original(tc, escaped_text)
         lang = _SSML_LANG.get()
-        if lang and isinstance(ssml, str):
-            ssml = ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
+        if not lang or not isinstance(ssml, str):
+            return ssml
+        ssml = ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
+        # Faqat umumiy xml:lang yetarli emas: multilingual ovoz ba'zi gaplarni
+        # o'zicha ingliz deb o'qib yuboradi. Matnni hujjatlashtirilgan
+        # <lang xml:lang='...'> ichiga olsak, til qat'iy belgilanadi va talaffuz
+        # ruscha bo'lib qoladi.
+        voice_open = ssml.find("<voice ")
+        voice_body = ssml.find(">", voice_open)
+        voice_close = ssml.rfind("</voice>")
+        if voice_open != -1 and voice_body != -1 and voice_close > voice_body:
+            ssml = (
+                f"{ssml[:voice_body + 1]}<lang xml:lang='{lang}'>"
+                f"{ssml[voice_body + 1:voice_close]}</lang>{ssml[voice_close:]}"
+            )
         return ssml
 
     try:
@@ -568,7 +614,8 @@ async def synthesize(
 
     Edge TTS vaqti-vaqti bilan ulanishni uzadi yoki bo'sh audio qaytaradi
     (NoAudioReceived / ConnectionClosedBeforeAudio). Shu sabab avval shu
-    ovozda ikki marta, keyin ro'yxatdagi keyingi ovozlarda urinamiz.
+    ovozda uch xil SSML bilan (matn tili, ovoz tili, til belgisisiz), keyin
+    ro'yxatdagi keyingi ovozlarda urinamiz.
     """
     if isinstance(voices, str):
         voices = [voices]
@@ -576,14 +623,11 @@ async def synthesize(
     timeout = max(60.0, len(text) / 25)
     last_exc: Exception | None = None
     for voice in voices:
-        for attempt in range(2):
+        # 1: matn tiliga mos xml:lang, 2: ovozning o'z tili, 3: til belgisisiz
+        lang_plan: tuple[str | None, ...] = (ssml_lang, _voice_locale(voice), None)
+        for attempt, attempt_lang in enumerate(lang_plan):
             out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
-            # 1-urinish: matn tiliga mos xml:lang, 2-urinish: ovozning o'z tili
-            token = (
-                _SSML_LANG.set(ssml_lang if attempt == 0 else _voice_locale(voice))
-                if _SSML_PATCH_OK
-                else None
-            )
+            token = _SSML_LANG.set(attempt_lang) if _SSML_PATCH_OK and attempt_lang else None
             try:
                 communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
                 await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
@@ -594,7 +638,7 @@ async def synthesize(
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
                 cleanup(out)
-                if attempt < 1:
+                if attempt < len(lang_plan) - 1:
                     await asyncio.sleep(0.8 * (attempt + 1))
             finally:
                 if token is not None:
