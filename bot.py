@@ -66,9 +66,19 @@ CYRILLIC_FALLBACKS: dict[str, tuple[str, ...]] = {
     "madina": ("ru-RU-SvetlanaNeural", "uk-UA-PolinaNeural"),
 }
 # Ingliz matn uchun ovozlar (birinchisi ishlamasa keyingisi sinaladi).
+# Ingliz matn uchun ovozlar. Birinchi ikkitasi yangi "multilingual"
+# neyron ovozlar (Copilot ovozi) — eng tabiiy eshitiladiganlari.
 ENGLISH_VOICES: dict[str, tuple[str, ...]] = {
-    "sardor": ("en-US-GuyNeural", "en-US-BrianNeural"),
-    "madina": ("en-US-AriaNeural", "en-US-JennyNeural"),
+    "sardor": (
+        "en-US-AndrewMultilingualNeural",
+        "en-US-BrianMultilingualNeural",
+        "en-US-GuyNeural",
+    ),
+    "madina": (
+        "en-US-AvaMultilingualNeural",
+        "en-US-EmmaMultilingualNeural",
+        "en-US-AriaNeural",
+    ),
 }
 
 DEFAULT_VOICE = "sardor"
