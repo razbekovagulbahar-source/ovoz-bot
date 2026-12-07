@@ -46,9 +46,11 @@ BASE_DIR = Path(__file__).resolve().parent
 TMP_DIR = BASE_DIR / "tmp_audio"
 TMP_DIR.mkdir(exist_ok=True)
 
-MAX_CHARS = 3000      # bir marta yuboriladigan eng ko'p belgi
-COOLDOWN_SEC = 3      # bir foydalanuvchi uchun urinishlar orasidagi pauza
-MAX_PARALLEL = 3      # bir vaqtda nechta ovoz yaratiladi
+MAX_CHARS = 3000          # bitta ovozli xabar uchun eng ko'p belgi
+MAX_TOTAL_CHARS = 50_000  # bitta so'rovda qabul qilinadigan eng ko'p belgi
+COOLDOWN_SEC = 3          # bir foydalanuvchi uchun urinishlar orasidagi pauza
+MAX_PARALLEL = 3          # bir vaqtda nechta ovoz yaratiladi
+CHUNK_SEND_DELAY = 0.7    # qismlar orasidagi pauza (Telegram flood limitidan himoya)
 
 VOICES: dict[str, tuple[str, str, str]] = {
     # key: (o'zbekcha ovoz, ruscha ovoz, tugma yozuvi)
@@ -177,6 +179,7 @@ user_rate: dict[int, str] = {}
 user_pitch: dict[int, str] = {}
 last_request: dict[int, float] = {}
 slot = asyncio.Semaphore(MAX_PARALLEL)
+active_jobs: dict[int, asyncio.Task] = {}   # foydalanuvchi bo'yicha davom etayotgan ish
 
 
 # ------------------------------------------------------------------ yordamchi
@@ -200,11 +203,12 @@ TEXT_HELP = (
     "<b>Qanday ishlataman?</b>\n\n"
     "1. Shunchaki matn yuboring — javoban ovoz keladi.\n"
     f"2. Matn uzunligi {MAX_CHARS} belgidan oshsa, avtomatik bo'lib yuboriladi.\n"
-    "3. Ovozni almashtirish: /ovoz\n"
-    "4. Tezlikni sozlash: /tezlik\n"
-    "5. Tonni sozlash: /ton\n"
-    "6. Fayl yuborish: .txt, .docx, .pdf\n"
-    "7. Ruscha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
+    f"3. Bitta so'rovda {MAX_TOTAL_CHARS} belgigacha matn yuborish mumkin.\n"
+    "4. Ovozni almashtirish: /ovoz\n"
+    "5. Tezlikni sozlash: /tezlik\n"
+    "6. Tonni sozlash: /ton\n"
+    "7. Fayl yuborish: .txt, .docx, .pdf\n"
+    "8. Ruscha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
     "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
@@ -277,12 +281,14 @@ async def synthesize(text: str, voice: str, rate: str = DEFAULT_RATE, pitch: str
     (NoAudioReceived / ConnectionClosedBeforeAudio). Shuning uchun bir necha
     marta qayta urinamiz.
     """
+    # Uzun bo'laklar sekinroq yaratiladi: har 25 belgi uchun 1s, kamida 60s.
+    timeout = max(60.0, len(text) / 25)
     last_exc: Exception | None = None
     for attempt in range(3):
         out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
         try:
             communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-            await asyncio.wait_for(communicate.save(str(out)), timeout=45)
+            await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
             if not out.exists() or out.stat().st_size < 800:
                 out.unlink(missing_ok=True)
                 raise RuntimeError("Ovoz fayli bo'sh keldi")
@@ -482,34 +488,17 @@ async def on_pitch_pick(callback: CallbackQuery) -> None:
 
 # ------------------------------------------------------------------ asosiy ish
 
-async def process_text(message: Message, text: str) -> None:
-    user_id = message.from_user.id
-    text = _sanitize_text((text or "").strip())
-
-    if len(text) < 2:
-        await message.reply("Iltimos, ovozga aylantirish uchun matn yozing 🙂")
-        return
-
-    if len(text) > MAX_CHARS * 5:
-        await message.reply(
-            f"Matn juda uzun ({len(text)} belgi). Iltimos, {MAX_CHARS * 5} belgidan "
-            "qisqaroq qiling."
-        )
-        return
-
-    now = time.monotonic()
-    if now - last_request.get(user_id, 0.0) < COOLDOWN_SEC:
-        await message.reply("Biroz sekinroq 🙂 Oldingi ovoz tugashini kuting.")
-        return
-    last_request[user_id] = now
-
-    voice_key, rate, pitch = get_prefs(user_id)
-
-    chunks = split_chunks(text, MAX_CHARS)
+async def _render_chunks(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    chunks: list[str],
+    voice_key: str,
+    rate: str,
+    pitch: str,
+) -> None:
+    """Bo'laklarni ketma-ket ovozga aylantirib yuboradi (fonda ishlaydi)."""
     total = len(chunks)
-    if total > 1:
-        await message.reply(f"Matn {total} qismga bo'lindi — ovozlar ketma-ket yuboriladi.")
-
     for i, chunk in enumerate(chunks, 1):
         mp3: Path | None = None
         ogg: Path | None = None
@@ -517,15 +506,16 @@ async def process_text(message: Message, text: str) -> None:
         voice_code = pick_voice_code(voice_key, chunk)
         try:
             async with slot:
-                await message.bot.send_chat_action(message.chat.id, ChatAction.RECORD_VOICE)
+                await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
                 mp3 = await synthesize(chunk, voice_code, rate, pitch)
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
             if ogg is not None:
-                await message.reply_voice(FSInputFile(ogg, filename="ovoz.ogg"), caption=caption)
+                await bot.send_voice(chat_id, FSInputFile(ogg, filename="ovoz.ogg"), caption=caption)
             else:
-                await message.reply_audio(
+                await bot.send_audio(
+                    chat_id,
                     FSInputFile(mp3, filename="ovoz.mp3"),
                     title="Ovoz Bot",
                     performer="Edge TTS",
@@ -534,15 +524,67 @@ async def process_text(message: Message, text: str) -> None:
             log.info("OK user=%s chunk=%d/%d chars=%d voice=%s", user_id, i, total, len(chunk), voice_code)
 
         except asyncio.TimeoutError:
-            await message.reply(f"Ovoz yaratish cho'zilib ketdi. {prefix}".strip())
+            await bot.send_message(chat_id, f"Ovoz yaratish cho'zilib ketdi. {prefix}".strip())
         except Exception as exc:  # noqa: BLE001 — foydalanuvchiga xato ko'rsatamiz
             log.exception("TTS xatosi user=%s text=%r", user_id, chunk[:80])
-            await message.reply(
-                f"Ovoz yaratishda xato yuz berdi 😔\n{prefix}".strip()
-            )
+            await bot.send_message(chat_id, f"Ovoz yaratishda xato yuz berdi 😔\n{prefix}".strip())
             log.debug("xato turi: %s", type(exc).__name__)
         finally:
             cleanup(mp3, ogg)
+
+        if i < total:
+            await asyncio.sleep(CHUNK_SEND_DELAY)
+
+
+async def process_text(message: Message, text: str) -> None:
+    user_id = message.from_user.id
+    text = _sanitize_text((text or "").strip())
+
+    if len(text) < 2:
+        await message.reply("Iltimos, ovozga aylantirish uchun matn yozing 🙂")
+        return
+
+    if len(text) > MAX_TOTAL_CHARS:
+        await message.reply(
+            f"Matn juda uzun ({len(text)} belgi). Iltimos, {MAX_TOTAL_CHARS} belgidan "
+            "qisqaroq qiling."
+        )
+        return
+
+    now = time.monotonic()
+    if now - last_request.get(user_id, 0.0) < COOLDOWN_SEC:
+        await message.reply("Biroz sekinroq 🙂 Oldingi ovoz tugashini kuting.")
+        return
+
+    running = active_jobs.get(user_id)
+    if running is not None and not running.done():
+        await message.reply("Oldingi matningiz hali ovozga aylantirilmoqda 🙂 Tugashini kuting.")
+        return
+
+    last_request[user_id] = now
+    voice_key, rate, pitch = get_prefs(user_id)
+
+    chunks = split_chunks(text, MAX_CHARS)
+    total = len(chunks)
+    if total > 1:
+        await message.reply(
+            f"⏳ Matn {total} qismga bo'lindi ({len(text)} belgi) — ovozlar ketma-ket yuboriladi."
+        )
+
+    # Uzun matn Telegram webhook javobini kutdirib qo'ymasligi uchun ish fonda bajariladi.
+    bot = message.bot
+    if bot is None:  # amalda bo'lmaydi, xavfsizlik uchun
+        return
+    task = asyncio.create_task(
+        _render_chunks(bot, message.chat.id, user_id, chunks, voice_key, rate, pitch)
+    )
+    active_jobs[user_id] = task
+
+    def _forget(done: asyncio.Task, uid: int = user_id) -> None:
+        if active_jobs.get(uid) is done:
+            active_jobs.pop(uid, None)
+
+    task.add_done_callback(_forget)
 
 
 @router.message(F.text)
@@ -606,6 +648,7 @@ def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Applicatio
     ).register(app, path=path)
     setup_application(app, dp, bot=bot)
     app.router.add_get("/", health)
+    app.router.add_get("/health", health)
     return app
 
 
