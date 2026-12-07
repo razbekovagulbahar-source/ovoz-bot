@@ -53,9 +53,17 @@ MAX_PARALLEL = 3          # bir vaqtda nechta ovoz yaratiladi
 CHUNK_SEND_DELAY = 0.7    # qismlar orasidagi pauza (Telegram flood limitidan himoya)
 
 VOICES: dict[str, tuple[str, str, str]] = {
-    # key: (o'zbekcha ovoz, ruscha ovoz, tugma yozuvi)
-    "sardor": ("uz-UZ-SardorNeural", "ru-RU-DmitryNeural", "👨 Erkak — Sardor"),
-    "madina": ("uz-UZ-MadinaNeural", "ru-RU-SvetlanaNeural", "👩 Ayol — Madina"),
+    # key: (lotin (o'zbek) ovoz, kirill ovoz, tugma yozuvi)
+    "sardor": ("uz-UZ-SardorNeural", "kk-KZ-DauletNeural", "👨 Erkak — Sardor"),
+    "madina": ("uz-UZ-MadinaNeural", "kk-KZ-AigulNeural", "👩 Ayol — Madina"),
+}
+
+# Kirill matn uchun zaxira ovozlar: birinchisi ishlamasa keyingisiga o'tiladi.
+# ru-RU ovozlari Microsoft tomonida vaqti-vaqti bilan butunlay yopiladi
+# (ConnectionClosedBeforeAudio, code 1006), shu sabab ular faqat zaxira.
+CYRILLIC_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "sardor": ("ru-RU-DmitryNeural", "uk-UA-OstapNeural"),
+    "madina": ("ru-RU-SvetlanaNeural", "uk-UA-PolinaNeural"),
 }
 DEFAULT_VOICE = "sardor"
 DEFAULT_RATE = "+0%"
@@ -225,19 +233,20 @@ def voice_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def pick_voice_code(voice_key: str, text: str) -> str:
-    """Matn kirill bo'lsa rus ovozini, aks holda o'zbek ovozini tanlaydi.
+def pick_voice_codes(voice_key: str, text: str) -> list[str]:
+    """Matn kirill bo'lsa kirill ovozlarini, aks holda o'zbek ovozini tanlaydi.
 
     Edge TTS o'zbek ovozi kirill (rus) matnini o'qiy olmaydi — bo'sh audio
-    qaytaradi. Shuning uchun skriptga qarab ovoz avtomatik almashtiriladi.
+    qaytaradi. Shuning uchun skriptga qarab ovoz avtomatik almashtiriladi va
+    xizmat bir ovozni yopsa, ro'yxatdagi keyingisi sinaladi.
     """
-    uz_code, ru_code, _label = VOICES[voice_key]
+    uz_code, cyr_code, _label = VOICES[voice_key]
     letters = [ch for ch in text if ch.isalpha()]
     if letters:
         cyr = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
         if cyr / len(letters) > 0.5:
-            return ru_code
-    return uz_code
+            return [cyr_code, *CYRILLIC_FALLBACKS.get(voice_key, ())]
+    return [uz_code]
 
 
 def rate_keyboard() -> InlineKeyboardMarkup:
@@ -274,30 +283,43 @@ def _sanitize_text(text: str) -> str:
     return text
 
 
-async def synthesize(text: str, voice: str, rate: str = DEFAULT_RATE, pitch: str = DEFAULT_PITCH) -> Path:
-    """Matnni mp3 faylga aylantiradi.
+async def synthesize(
+    text: str,
+    voices: list[str] | str,
+    rate: str = DEFAULT_RATE,
+    pitch: str = DEFAULT_PITCH,
+) -> tuple[Path, str]:
+    """Matnni mp3 faylga aylantiradi va ishlatilgan ovozni qaytaradi.
 
-    Edge TTS vaqt-vaqti bilan ulanishni uzadi yoki bo'sh audio qaytaradi
-    (NoAudioReceived / ConnectionClosedBeforeAudio). Shuning uchun bir necha
-    marta qayta urinamiz.
+    Edge TTS vaqti-vaqti bilan ulanishni uzadi yoki bo'sh audio qaytaradi
+    (NoAudioReceived / ConnectionClosedBeforeAudio). Shu sabab avval shu
+    ovozda ikki marta, keyin ro'yxatdagi keyingi ovozlarda urinamiz.
     """
+    if isinstance(voices, str):
+        voices = [voices]
     # Uzun bo'laklar sekinroq yaratiladi: har 25 belgi uchun 1s, kamida 60s.
     timeout = max(60.0, len(text) / 25)
     last_exc: Exception | None = None
-    for attempt in range(3):
-        out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
-        try:
-            communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
-            await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
-            if not out.exists() or out.stat().st_size < 800:
-                out.unlink(missing_ok=True)
-                raise RuntimeError("Ovoz fayli bo'sh keldi")
-            return out
-        except Exception as exc:  # noqa: BLE001
-            last_exc = exc
-            cleanup(out)
-            if attempt < 2:
-                await asyncio.sleep(0.8 * (attempt + 1))
+    for voice in voices:
+        for attempt in range(2):
+            out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
+            try:
+                communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+                await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
+                if not out.exists() or out.stat().st_size < 800:
+                    out.unlink(missing_ok=True)
+                    raise RuntimeError("Ovoz fayli bo'sh keldi")
+                return out, voice
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+                cleanup(out)
+                if attempt < 1:
+                    await asyncio.sleep(0.8 * (attempt + 1))
+        log.warning(
+            "Ovoz ishlamadi: %s (%s), keyingi variant sinaladi",
+            voice,
+            type(last_exc).__name__ if last_exc else "?",
+        )
     if last_exc is not None:
         raise last_exc
     raise RuntimeError("Ovoz yaratilmadi")
@@ -503,11 +525,12 @@ async def _render_chunks(
         mp3: Path | None = None
         ogg: Path | None = None
         prefix = f"({i}/{total})" if total > 1 else ""
-        voice_code = pick_voice_code(voice_key, chunk)
+        voice_codes = pick_voice_codes(voice_key, chunk)
+        used_voice = voice_codes[0]
         try:
             async with slot:
                 await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
-                mp3 = await synthesize(chunk, voice_code, rate, pitch)
+                mp3, used_voice = await synthesize(chunk, voice_codes, rate, pitch)
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
@@ -521,7 +544,7 @@ async def _render_chunks(
                     performer="Edge TTS",
                     caption=caption,
                 )
-            log.info("OK user=%s chunk=%d/%d chars=%d voice=%s", user_id, i, total, len(chunk), voice_code)
+            log.info("OK user=%s chunk=%d/%d chars=%d voice=%s", user_id, i, total, len(chunk), used_voice)
 
         except asyncio.TimeoutError:
             await bot.send_message(chat_id, f"Ovoz yaratish cho'zilib ketdi. {prefix}".strip())
