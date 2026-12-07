@@ -669,14 +669,19 @@ RU_EMOTION_WORDS: dict[str, tuple[str, ...]] = {
     ),
 }
 # emotsiya -> (tezlik %, ton Hz, ovoz balandligi %)
+# Ataylab yumshoq qiymatlar: bir gapdan ikkinchisiga o'tish sezilarli, lekin
+# sun'iy "sakrash" bo'lib eshitilmaydigan darajada.
 RU_EMOTION_PROFILE: dict[str, tuple[int, int, int]] = {
-    "happy": (8, 6, 8),
-    "sad": (-12, -5, -8),
-    "angry": (10, 4, 12),
-    "question": (-5, 6, 0),
-    "exclaim": (6, 4, 6),
+    "happy": (5, 3, 5),
+    "sad": (-8, -3, -5),
+    "angry": (6, 3, 7),
+    "question": (-3, 3, 0),
+    "exclaim": (4, 2, 4),
     "neutral": (0, 0, 0),
 }
+# Qo'shni bo'laklar orasidagi eng katta farq (tezlik %, ton Hz, balandlik %).
+# Kattaroq farq talab qilinsa ham, ohang bir necha gapda asta siljiydi.
+RU_MAX_STEP: tuple[int, int, int] = (4, 2, 4)
 MAX_RU_SEGMENTS = 4      # bitta xabar uchun eng ko'p ohang bo'lagi (kechikish chegarasi)
 
 
@@ -697,22 +702,27 @@ def _ru_emotion_of(sentence: str) -> str:
     return "neutral"
 
 
-def _shifted_percent(base: str, delta: int, limit: int) -> str:
+def _percent_int(base: str, limit: int) -> int:
     m = _re.fullmatch(r"\s*([+-]?)(\d+)\s*%\s*", base or "")
     n = 0 if not m else int(m.group(2)) * (-1 if m.group(1) == "-" else 1)
-    return f"{max(-limit, min(limit, n + delta)):+d}%"
+    return max(-limit, min(limit, n))
 
 
-def _shifted_hz(base: str, delta: int, limit: int) -> str:
+def _hz_int(base: str, limit: int) -> int:
     m = _re.fullmatch(r"\s*([+-]?)(\d+)\s*Hz\s*", base or "")
     n = 0 if not m else int(m.group(2)) * (-1 if m.group(1) == "-" else 1)
-    return f"{max(-limit, min(limit, n + delta)):+d}Hz"
+    return max(-limit, min(limit, n))
 
 
 def russian_emotion_segments(
     text: str, rate: str, pitch: str
 ) -> list[tuple[str, str, str, str]]:
-    """Matnni ohang bo'laklariga bo'ladi: (matn, tezlik, ton, balandlik)."""
+    """Matnni ohang bo'laklariga bo'ladi: (matn, tezlik, ton, balandlik).
+
+    Ohang keskin sakramasligi uchun har bo'lak oldingi bo'lakdan cheklangan
+    qadam bilan siljiydi (RU_MAX_STEP): foydalanuvchi tanlagan tezlik/ton
+    asos bo'lib qoladi, emotsiya esa ustiga yumshoq qatlam bo'lib qo'shiladi.
+    """
     sentences = _sentence_split(text)
     if len(sentences) < 2 or len(text) < 40:
         return [(text, rate, pitch, "+0%")]
@@ -728,18 +738,37 @@ def russian_emotion_segments(
     while len(groups) > MAX_RU_SEGMENTS:
         _emo, tail = groups.pop()
         groups[-1][1].extend(tail)
+    # Bir xil ohangdagi qo'shni bo'laklarga bo'lib yubormaymiz.
+    merged: list[list] = []
+    for emo, parts in groups:
+        if merged and merged[-1][0] == emo:
+            merged[-1][1].extend(parts)
+        else:
+            merged.append([emo, parts])
+    groups = merged
+
+    base_rate = _percent_int(rate, 25)
+    base_pitch = _hz_int(pitch, 14)
+    prev = (base_rate, base_pitch, 0)
 
     segments: list[tuple[str, str, str, str]] = []
     for emo, parts in groups:
         d_rate, d_pitch, d_volume = RU_EMOTION_PROFILE.get(
             emo, RU_EMOTION_PROFILE["neutral"]
         )
+        target = (base_rate + d_rate, base_pitch + d_pitch, d_volume)
+        # Har bo'lak oldingi ohangdan eng ko'p RU_MAX_STEP uzoqlashadi.
+        cur = tuple(
+            prev[i] + max(-RU_MAX_STEP[i], min(RU_MAX_STEP[i], target[i] - prev[i]))
+            for i in range(3)
+        )
+        prev = cur
         segments.append(
             (
                 " ".join(parts),
-                _shifted_percent(rate, d_rate, 25),
-                _shifted_hz(pitch, d_pitch, 14),
-                _shifted_percent("+0%", d_volume, 20),
+                f"{cur[0]:+d}%",
+                f"{cur[1]:+d}Hz",
+                f"{cur[2]:+d}%",
             )
         )
     return segments
@@ -754,9 +783,15 @@ async def _concat_mp3(parts: list[Path]) -> Path | None:
     args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
     for part in parts:
         args += ["-i", str(part)]
-    chain = "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[out]"
+    # Bo'laklar 60 ms kesishib ulanadi: ohang almashganda ham "chok" eshitilmaydi.
+    chain = ""
+    prev_label = "[0:a]"
+    for i in range(1, n):
+        label = "[out]" if i == n - 1 else f"[m{i}]"
+        chain += f"{prev_label}[{i}:a]acrossfade=d=0.06:c1=tri:c2=tri{label};"
+        prev_label = label
     args += [
-        "-filter_complex", chain, "-map", "[out]",
+        "-filter_complex", chain.rstrip(";"), "-map", "[out]",
         "-c:a", "libmp3lame", "-b:a", "64k", "-ar", "24000", "-ac", "1",
         str(out),
     ]
@@ -797,13 +832,31 @@ async def synthesize_emotional(
     parts: list[Path] = []
     used_voice: str | None = None
     try:
-        for seg_text, seg_rate, seg_pitch, seg_volume in segments:
-            seg_voices: list[str] | str = [used_voice] if used_voice else voices
-            part, voice = await synthesize(
-                seg_text, seg_voices, seg_rate, seg_pitch, ssml_lang, seg_volume
-            )
-            used_voice = used_voice or voice
-            parts.append(part)
+        # Bo'laklar parallel yaratiladi: kechikish bo'laklar soniga qarab
+        # cho'zilib ketmaydi (eng sekin bo'lak qancha olsa, shuncha kutamiz).
+        results = await asyncio.gather(
+            *[
+                synthesize(t, voices, r, p, ssml_lang, v)
+                for t, r, p, v in segments
+            ],
+            return_exceptions=True,
+        )
+        failed: BaseException | None = None
+        voices_used: set[str] = set()
+        for item in results:
+            if isinstance(item, BaseException):
+                failed = failed or item
+                continue
+            seg_part, seg_voice = item
+            parts.append(seg_part)
+            voices_used.add(seg_voice)
+        if failed is not None:
+            raise failed
+        if len(voices_used) > 1:
+            # Turli ovozlar aralashib ketmasin: bitta ovozda qaytadan o'qiymiz.
+            log.warning("Emotsiyada ovozlar mos kelmadi: %s", sorted(voices_used))
+            return await synthesize(text, voices, rate, pitch, ssml_lang)
+        used_voice = next(iter(voices_used), None)
         merged = await _concat_mp3(parts)
         if merged is not None:
             return merged, used_voice or str(voices)
