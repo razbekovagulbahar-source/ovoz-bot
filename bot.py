@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import logging
 import os
 import shutil
@@ -65,6 +66,18 @@ CYRILLIC_FALLBACKS: dict[str, tuple[str, ...]] = {
     "sardor": ("ru-RU-DmitryNeural", "uk-UA-OstapNeural"),
     "madina": ("ru-RU-SvetlanaNeural", "uk-UA-PolinaNeural"),
 }
+# Rus matn uchun ovozlar. ru-RU-* ovozlari Microsoft tomonida yopilgan
+# (ConnectionClosedBeforeAudio), shu sabab "multilingual" neyron ovozlar
+# ishlatiladi — ular ruschani ona tili talaffuzida o'qiydi.
+RUSSIAN_VOICES: dict[str, tuple[str, ...]] = {
+    "sardor": ("en-US-AndrewMultilingualNeural", "en-US-BrianMultilingualNeural"),
+    "madina": ("en-US-AvaMultilingualNeural", "en-US-EmmaMultilingualNeural"),
+}
+# Qozoq/o'zbek kirill yozuviga xos harflar. Ular bo'lmasa kirill matn rus
+# matni deb hisoblanadi.
+CYRILLIC_MARKERS = set("әғқңөұүһіўҳ")
+# Til turi -> SSML xml:lang
+LANG_TO_SSML = {"uz": "uz-UZ", "en": "en-US", "ru": "ru-RU", "kk": "kk-KZ"}
 # Ingliz matn uchun ovozlar (birinchisi ishlamasa keyingisi sinaladi).
 # Ingliz matn uchun ovozlar. Birinchi ikkitasi yangi "multilingual"
 # neyron ovozlar (Copilot ovozi) — eng tabiiy eshitiladiganlari.
@@ -381,18 +394,28 @@ def _language_scores(text: str) -> tuple[float, float]:
 
 
 def detect_language(text: str) -> str:
-    """Matn tilini aniqlaydi: "cyrillic", "en" yoki "uz"."""
+    """Matn tilini aniqlaydi: "uz", "en", "ru" yoki "kk"."""
     letters = [ch for ch in text if ch.isalpha()]
     if not letters:
         return "uz"
     cyr = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
     if cyr / len(letters) > 0.5:
-        return "cyrillic"
+        # maxsus harflar bo'lsa qozoq/o'zbek kirill, aks holda rus tili
+        if any(ch.lower() in CYRILLIC_MARKERS for ch in letters):
+            return "kk"
+        return "ru"
 
     uz_score, en_score = _language_scores(text)
     if en_score > uz_score:
         return "en"
     return "uz"
+
+
+def lang_kind(text: str, lang_pref: str = DEFAULT_LANG) -> str:
+    """Til turi: "uz" | "en" | "ru" | "kk" (qo'lda tanlov ustuvor)."""
+    if lang_pref in ("uz", "en", "ru"):
+        return lang_pref
+    return detect_language(text)
 
 
 def pick_voice_codes(voice_key: str, text: str, lang_pref: str = DEFAULT_LANG) -> list[str]:
@@ -402,30 +425,26 @@ def pick_voice_codes(voice_key: str, text: str, lang_pref: str = DEFAULT_LANG) -
     yuboriladi; "auto" bo'lsa matn tiliga qarab tanlanadi.
     """
     uz_code, cyr_code, _label = VOICES[voice_key]
-    if lang_pref == "en":
-        lang = "en"
-    elif lang_pref == "ru":
-        lang = "cyrillic"
-    elif lang_pref == "uz":
-        lang = "uz"
-    else:
-        lang = detect_language(text)
+    kind = lang_kind(text, lang_pref)
 
-    if lang == "cyrillic":
+    if kind == "ru":
+        # ruscha: multilingual neyron ovoz (ona tili talaffuzi), zaxira — kk
+        return [*RUSSIAN_VOICES.get(voice_key, ()), cyr_code]
+    if kind == "kk":
         return [cyr_code, *CYRILLIC_FALLBACKS.get(voice_key, ())]
-    if lang == "en":
+    if kind == "en":
         return [*ENGLISH_VOICES.get(voice_key, ()), uz_code]
     return [uz_code]
 
 
-def prosody_for(voice_codes: list[str], rate: str, pitch: str) -> tuple[str, str]:
+def prosody_for(kind: str, rate: str, pitch: str) -> tuple[str, str]:
     """Ovozga mos tezlik va tonni qaytaradi.
 
-    Ingliz ovozlari foydalanuvchi tanlagan +50%/+5Hz kabi sozlamalarda
-    sun'iy eshitiladi, shu sabab ingliz matn doim neytral (+0%/+0Hz)
-    ohangda o'qiladi. Boshqa tillarda tanlov saqlanadi.
+    Ingliz matn foydalanuvchi tanlagan +50%/+5Hz kabi sozlamalarda sun'iy
+    eshitiladi, shu sabab ingliz matn doim neytral (+0%/+0Hz) ohangda
+    o'qiladi. Boshqa tillarda tanlov saqlanadi.
     """
-    if voice_codes and voice_codes[0].startswith("en-"):
+    if kind == "en":
         return DEFAULT_RATE, DEFAULT_PITCH
     return rate, pitch
 
@@ -475,11 +494,36 @@ def _sanitize_text(text: str) -> str:
     return text
 
 
+# --------------------------------------------------------------- SSML til belgisi
+# edge-tts SSML ichida xml:lang doim 'en-US' bo'ladi. Multilingual ovozlar matn
+# tilini o'zi aniqlasa ham, to'g'ri belgi bilan rus/o'zbek matnni aniq ona tili
+# talaffuzida o'qiydi.
+_SSML_LANG: contextvars.ContextVar[str | None] = contextvars.ContextVar("ssml_lang", default=None)
+_orig_mkssml = edge_tts.communicate.mkssml
+
+
+def _mkssml_with_lang(tc, escaped_text):  # noqa: ANN001, ANN201 — edge-tts internallari
+    ssml = _orig_mkssml(tc, escaped_text)
+    lang = _SSML_LANG.get()
+    if lang:
+        ssml = ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
+    return ssml
+
+
+edge_tts.communicate.mkssml = _mkssml_with_lang
+
+
+def _voice_locale(voice: str) -> str:
+    parts = voice.split("-")
+    return "-".join(parts[:2]) if len(parts) >= 2 else "en-US"
+
+
 async def synthesize(
     text: str,
     voices: list[str] | str,
     rate: str = DEFAULT_RATE,
     pitch: str = DEFAULT_PITCH,
+    ssml_lang: str | None = None,
 ) -> tuple[Path, str]:
     """Matnni mp3 faylga aylantiradi va ishlatilgan ovozni qaytaradi.
 
@@ -495,6 +539,8 @@ async def synthesize(
     for voice in voices:
         for attempt in range(2):
             out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
+            # 1-urinish: matn tiliga mos xml:lang, 2-urinish: ovozning o'z tili
+            token = _SSML_LANG.set(ssml_lang if attempt == 0 else _voice_locale(voice))
             try:
                 communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
                 await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
@@ -507,6 +553,8 @@ async def synthesize(
                 cleanup(out)
                 if attempt < 1:
                     await asyncio.sleep(0.8 * (attempt + 1))
+            finally:
+                _SSML_LANG.reset(token)
         log.warning(
             "Ovoz ishlamadi: %s (%s), keyingi variant sinaladi",
             voice,
@@ -748,11 +796,15 @@ async def _render_chunks(
         prefix = f"({i}/{total})" if total > 1 else ""
         voice_codes = pick_voice_codes(voice_key, chunk, lang)
         used_voice = voice_codes[0]
-        chunk_rate, chunk_pitch = prosody_for(voice_codes, rate, pitch)
+        kind = lang_kind(chunk, lang)
+        chunk_rate, chunk_pitch = prosody_for(kind, rate, pitch)
+        chunk_ssml_lang = LANG_TO_SSML.get(kind, "en-US")
         try:
             async with slot:
                 await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
-                mp3, used_voice = await synthesize(chunk, voice_codes, chunk_rate, chunk_pitch)
+                mp3, used_voice = await synthesize(
+                    chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
+                )
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
