@@ -650,8 +650,9 @@ async def synthesize(
 # Bepul Edge endpoint SSML ichida faqat tashqi <prosody> ni qabul qiladi:
 # <lang>, <break>, ichki <prosody> yoki <mstts:express-as> yuborilsa ulanish
 # 1007 xato bilan yopiladi (tekshirilgan). Shu sabab emotsiya boshqacha
-# beriladi: matn gaplarga bo'linadi, har bir gap ma'nosiga qarab biroz tezroq/
-# sekinroq, balandroq/pastroq o'qiladi, keyin bo'laklar bitta faylga ulanadi.
+# beriladi: matn gaplarga bo'linadi, har bir gap ma'nosi va kuchiga qarab
+# biroz tezroq/sekinroq, balandroq/pastroq o'qiladi, gaplar orasiga tinish
+# belgisiga mos tabiiy pauza qo'shiladi va hammasi bitta faylga ulanadi.
 RU_EMOTION_WORDS: dict[str, tuple[str, ...]] = {
     "happy": (
         "рад", "радост", "отличн", "прекрасн", "супер", "класс", "здоров",
@@ -684,22 +685,58 @@ RU_EMOTION_PROFILE: dict[str, tuple[int, int, int]] = {
 RU_MAX_STEP: tuple[int, int, int] = (4, 2, 4)
 MAX_RU_SEGMENTS = 4      # bitta xabar uchun eng ko'p ohang bo'lagi (kechikish chegarasi)
 
+# Gap oxiridagi belgi -> undan keyingi pauza (ms). Bepul Edge endpoint SSML
+# ichida <break> qabul qilmaydi, shuning uchun pauza bo'laklar orasiga
+# sukunat qo'shib beriladi — bu tabiiy nafas/ma'no ajratishini eslatadi.
+# Bo'laklarning o'z chetidagi sukunati kesib tashlanadi (_concat_mp3),
+# shuning uchun bu qiymatlar butun gap oralig'ini bildiradi.
+RU_PAUSES: tuple[tuple[tuple[str, ...], int], ...] = (
+    (("…", "..."), 620),
+    (("?",), 520),
+    (("!",), 500),
+    ((".",), 430),
+    ((",", ";", ":", "—", "-"), 260),
+)
+RU_PAUSE_DEFAULT = 330
+
 
 def _sentence_split(text: str) -> list[str]:
     return [p for p in _re.split(r"(?<=[.!?…])\s+", text.strip()) if p.strip()]
 
 
-def _ru_emotion_of(sentence: str) -> str:
-    """Gap ohangini aniqlaydi: so'zlar -> savol/undov -> neytral."""
+def _ru_emotion_of(sentence: str) -> tuple[str, float]:
+    """Gap ohangi va kuchi: ("sad", 1.0..1.6).
+
+    Kuch gapdagi emotsional so'zlar soni va "!!" kabi belgilardan olinadi:
+    bitta "плохо" — yumshoq xafa, uchta so'z yoki "!!!" — yaqqolroq.
+    """
     low = sentence.lower()
+    words = _re.findall(r"[а-яё]+", low)
     for name in ("angry", "sad", "happy"):
-        if any(stem in low for stem in RU_EMOTION_WORDS[name]):
-            return name
+        stems = RU_EMOTION_WORDS[name]
+        hits = sum(1 for w in words if any(stem in w for stem in stems))
+        if hits:
+            boost = 1.0 + 0.3 * (min(hits, 3) - 1)
+            if sentence.count("!") >= 2:
+                boost += 0.2
+            return name, min(boost, 1.6)
     if "?" in sentence:
-        return "question"
+        return "question", 1.0
     if "!" in sentence:
-        return "exclaim"
-    return "neutral"
+        return "exclaim", 1.2 if sentence.count("!") >= 2 else 1.0
+    # KATTA harflar bilan yozilgan so'z urg'u bo'lib o'qiladi.
+    if _re.search(r"\b[А-ЯЁ]{3,}\b", sentence):
+        return "exclaim", 1.1
+    return "neutral", 1.0
+
+
+def _ru_pause_after(text: str) -> int:
+    """Bo'lak oxiridagi belgiga qarab pauza (ms)."""
+    tail = text.rstrip()
+    for marks, ms in RU_PAUSES:
+        if tail.endswith(marks):
+            return ms
+    return RU_PAUSE_DEFAULT
 
 
 def _percent_int(base: str, limit: int) -> int:
@@ -716,46 +753,58 @@ def _hz_int(base: str, limit: int) -> int:
 
 def russian_emotion_segments(
     text: str, rate: str, pitch: str
-) -> list[tuple[str, str, str, str]]:
-    """Matnni ohang bo'laklariga bo'ladi: (matn, tezlik, ton, balandlik).
+) -> list[tuple[str, str, str, str, int]]:
+    """Matnni ohang bo'laklariga bo'ladi: (matn, tezlik, ton, balandlik, pauza).
 
     Ohang keskin sakramasligi uchun har bo'lak oldingi bo'lakdan cheklangan
     qadam bilan siljiydi (RU_MAX_STEP): foydalanuvchi tanlagan tezlik/ton
     asos bo'lib qoladi, emotsiya esa ustiga yumshoq qatlam bo'lib qo'shiladi.
     """
     sentences = _sentence_split(text)
-    if len(sentences) < 2 or len(text) < 40:
-        return [(text, rate, pitch, "+0%")]
+    # "Ура! Мы победили!" kabi qisqa xabarlar ham emotsiya bilan o'qilsin.
+    if len(sentences) < 2 or len(text) < 12:
+        return [(text, rate, pitch, "+0%", 0)]
 
-    groups: list[list] = []  # [emotsiya, [gaplar]]
+    groups: list[list] = []  # [emotsiya, kuch, [gaplar]]
     for sentence in sentences:
-        emo = _ru_emotion_of(sentence)
+        emo, boost = _ru_emotion_of(sentence)
         if groups and groups[-1][0] == emo:
-            groups[-1][1].append(sentence)
+            groups[-1][1] = max(groups[-1][1], boost)
+            groups[-1][2].append(sentence)
         else:
-            groups.append([emo, [sentence]])
+            groups.append([emo, boost, [sentence]])
     # Juda ko'p bo'lak so'rovni sekinlashtiradi: oxirgilarini birlashtiramiz.
     while len(groups) > MAX_RU_SEGMENTS:
-        _emo, tail = groups.pop()
-        groups[-1][1].extend(tail)
+        _emo, boost, tail = groups.pop()
+        groups[-1][1] = max(groups[-1][1], boost)
+        groups[-1][2].extend(tail)
     # Bir xil ohangdagi qo'shni bo'laklarga bo'lib yubormaymiz.
     merged: list[list] = []
-    for emo, parts in groups:
+    for emo, boost, parts in groups:
         if merged and merged[-1][0] == emo:
-            merged[-1][1].extend(parts)
+            merged[-1][1] = max(merged[-1][1], boost)
+            merged[-1][2].extend(parts)
         else:
-            merged.append([emo, parts])
+            merged.append([emo, boost, parts])
     groups = merged
 
     base_rate = _percent_int(rate, 25)
     base_pitch = _hz_int(pitch, 14)
     prev = (base_rate, base_pitch, 0)
 
-    segments: list[tuple[str, str, str, str]] = []
-    for emo, parts in groups:
+    segments: list[tuple[str, str, str, str, int]] = []
+    for emo, boost, parts in groups:
         d_rate, d_pitch, d_volume = RU_EMOTION_PROFILE.get(
             emo, RU_EMOTION_PROFILE["neutral"]
         )
+        # Kuchli gapda ohang ko'proq siljiydi, lekin chegaradan chiqmaydi.
+        d_rate = int(round(d_rate * boost))
+        d_pitch = int(round(d_pitch * boost))
+        d_volume = int(round(d_volume * boost))
+        # "..." bilan tugagan gap cho'zilib, pasayib o'qiladi.
+        if parts[-1].rstrip().endswith(("…", "...")):
+            d_rate -= 3
+            d_pitch -= 1
         target = (base_rate + d_rate, base_pitch + d_pitch, d_volume)
         # Har bo'lak oldingi ohangdan eng ko'p RU_MAX_STEP uzoqlashadi.
         cur = tuple(
@@ -769,29 +818,50 @@ def russian_emotion_segments(
                 f"{cur[0]:+d}%",
                 f"{cur[1]:+d}Hz",
                 f"{cur[2]:+d}%",
+                _ru_pause_after(parts[-1]),
             )
         )
     return segments
 
 
-async def _concat_mp3(parts: list[Path]) -> Path | None:
-    """Bo'laklarni bitta mp3 ga ulaydi (ffmpeg bo'lmasa None)."""
+async def _concat_mp3(parts: list[Path], pauses: list[int] | None = None) -> Path | None:
+    """Bo'laklarni pauzalar bilan bitta mp3 ga ulaydi (ffmpeg bo'lmasa None)."""
     if not FFMPEG or len(parts) < 2:
         return None
     out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
     n = len(parts)
+    gaps = list(pauses or [])
+    while len(gaps) < n - 1:
+        gaps.append(RU_PAUSE_DEFAULT)
+
     args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
     for part in parts:
         args += ["-i", str(part)]
-    # Bo'laklar 60 ms kesishib ulanadi: ohang almashganda ham "chok" eshitilmaydi.
-    chain = ""
-    prev_label = "[0:a]"
-    for i in range(1, n):
-        label = "[out]" if i == n - 1 else f"[m{i}]"
-        chain += f"{prev_label}[{i}:a]acrossfade=d=0.06:c1=tri:c2=tri{label};"
-        prev_label = label
+    # Har bo'lak orasiga sukunat: gap chegarasidagi tabiiy nafas/pauza.
+    for i in range(n - 1):
+        args += [
+            "-f", "lavfi", "-t", f"{max(0, gaps[i]) / 1000:.3f}",
+            "-i", "anullsrc=r=24000:cl=mono",
+        ]
+    # Har bo'lakning bosh/oxiridagi sukunat kesiladi (pastda o'zimiz qo'shamiz),
+    # aks holda pauza ikki marta qo'shilib o'qish cho'zilib ketadi.
+    # apad: kesilgan so'z oxiri zaiflashib qolmasligi uchun 50 ms himoya.
+    trim = (
+        "silenceremove=start_periods=1:start_duration=0.06:start_threshold=-45dB,"
+        "areverse,"
+        "silenceremove=start_periods=1:start_duration=0.06:start_threshold=-45dB,"
+        "areverse,apad=pad_dur=0.05"
+    )
+    chain = "".join(f"[{i}:a]{trim}[p{i}];" for i in range(n))
+    # Input tartibi: bo'lak, sukunat, bo'lak, sukunat, ...
+    order: list[str] = []
+    for i in range(n):
+        order.append(f"[p{i}]")
+        if i < n - 1:
+            order.append(f"[{n + i}:a]")
+    chain += "".join(order) + f"concat=n={len(order)}:v=0:a=1[out]"
     args += [
-        "-filter_complex", chain.rstrip(";"), "-map", "[out]",
+        "-filter_complex", chain, "-map", "[out]",
         "-c:a", "libmp3lame", "-b:a", "64k", "-ar", "24000", "-ac", "1",
         str(out),
     ]
@@ -837,7 +907,7 @@ async def synthesize_emotional(
         results = await asyncio.gather(
             *[
                 synthesize(t, voices, r, p, ssml_lang, v)
-                for t, r, p, v in segments
+                for t, r, p, v, _pause in segments
             ],
             return_exceptions=True,
         )
@@ -857,7 +927,7 @@ async def synthesize_emotional(
             log.warning("Emotsiyada ovozlar mos kelmadi: %s", sorted(voices_used))
             return await synthesize(text, voices, rate, pitch, ssml_lang)
         used_voice = next(iter(voices_used), None)
-        merged = await _concat_mp3(parts)
+        merged = await _concat_mp3(parts, [seg[4] for seg in segments[:-1]])
         if merged is not None:
             return merged, used_voice or str(voices)
         log.warning("Emotsiyali o'qish birlashtirilmadi, oddiy usulga qaytildi")
