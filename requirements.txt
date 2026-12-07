@@ -1,5 +1,5 @@
 aiogram>=3.15
-edge-tts>=7.0
+edge-tts==7.4.2
 python-dotenv>=1.0
 imageio-ffmpeg>=0.5
 python-docx>=1.1

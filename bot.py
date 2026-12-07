@@ -498,19 +498,58 @@ def _sanitize_text(text: str) -> str:
 # edge-tts SSML ichida xml:lang doim 'en-US' bo'ladi. Multilingual ovozlar matn
 # tilini o'zi aniqlasa ham, to'g'ri belgi bilan rus/o'zbek matnni aniq ona tili
 # talaffuzida o'qiydi.
+# Patch edge-tts ichki `mkssml` funksiyasiga tayanadi. Kutubxona yangilanib
+# bu funksiya yo'qolsa yoki boshqa SSML qaytarsa, patch o'rnatilmaydi va bot
+# avvalgidek ishlaydi (xml:lang='en-US' bilan) — ishga tushmay qolmaydi.
 _SSML_LANG: contextvars.ContextVar[str | None] = contextvars.ContextVar("ssml_lang", default=None)
-_orig_mkssml = edge_tts.communicate.mkssml
+_SSML_PATCH_OK = False
 
 
-def _mkssml_with_lang(tc, escaped_text):  # noqa: ANN001, ANN201 — edge-tts internallari
-    ssml = _orig_mkssml(tc, escaped_text)
-    lang = _SSML_LANG.get()
-    if lang:
-        ssml = ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
-    return ssml
+class _SsmlProbe:
+    """mkssml sinovi uchun TTSConfig o'rnini bosuvchi eng kichik obyekt."""
+
+    voice = "en-US-GuyNeural"
+    pitch = "+0Hz"
+    rate = "+0%"
+    volume = "+0%"
 
 
-edge_tts.communicate.mkssml = _mkssml_with_lang
+def _install_ssml_lang_patch() -> bool:
+    """edge-tts SSML'iga xml:lang qo'shadigan patch'ni xavfsiz o'rnatadi.
+
+    Funksiya topilmasa yoki kutilgan SSML'ni qaytarmasa, False qaytaradi
+    (patch qo'llanmaydi, TTS o'zgarishsiz ishlaydi).
+    """
+    module = getattr(edge_tts, "communicate", None)
+    original = getattr(module, "mkssml", None)
+    if not callable(original):
+        return False
+
+    try:
+        probe = original(_SsmlProbe(), "test")
+    except Exception:  # noqa: BLE001 — imzo o'zgargan bo'lishi mumkin
+        return False
+    if not isinstance(probe, str) or "xml:lang='en-US'" not in probe:
+        return False
+
+    def patched(tc, escaped_text):  # noqa: ANN001, ANN201 — edge-tts internallari
+        ssml = original(tc, escaped_text)
+        lang = _SSML_LANG.get()
+        if lang and isinstance(ssml, str):
+            ssml = ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
+        return ssml
+
+    try:
+        module.mkssml = patched
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+try:
+    _SSML_PATCH_OK = _install_ssml_lang_patch()
+except Exception:  # noqa: BLE001 — bot hech qanday holatda to'xtamaydi
+    _SSML_PATCH_OK = False
 
 
 def _voice_locale(voice: str) -> str:
@@ -540,7 +579,11 @@ async def synthesize(
         for attempt in range(2):
             out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
             # 1-urinish: matn tiliga mos xml:lang, 2-urinish: ovozning o'z tili
-            token = _SSML_LANG.set(ssml_lang if attempt == 0 else _voice_locale(voice))
+            token = (
+                _SSML_LANG.set(ssml_lang if attempt == 0 else _voice_locale(voice))
+                if _SSML_PATCH_OK
+                else None
+            )
             try:
                 communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
                 await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
@@ -554,7 +597,8 @@ async def synthesize(
                 if attempt < 1:
                     await asyncio.sleep(0.8 * (attempt + 1))
             finally:
-                _SSML_LANG.reset(token)
+                if token is not None:
+                    _SSML_LANG.reset(token)
         log.warning(
             "Ovoz ishlamadi: %s (%s), keyingi variant sinaladi",
             voice,
@@ -1035,6 +1079,10 @@ async def main() -> None:
     allowed = dp.resolve_used_update_types()
 
     log.info("Rejim: webhook | ffmpeg: %s", FFMPEG or "yo'q (audio fayl yuboriladi)")
+    log.info(
+        "SSML til patch: %s",
+        "faol" if _SSML_PATCH_OK else "o'chirilgan (edge-tts internallari o'zgargan)",
+    )
 
     try:
         await _run_webhook(bot, dp, base_url, allowed)
