@@ -74,6 +74,7 @@ ENGLISH_VOICES: dict[str, tuple[str, ...]] = {
 DEFAULT_VOICE = "sardor"
 DEFAULT_RATE = "+0%"
 DEFAULT_PITCH = "+0Hz"
+DEFAULT_LANG = "auto"      # "auto" | "uz" | "ru" | "en"
 
 RATES: dict[str, str] = {
     "-25%": "🐢 Sekin",
@@ -86,6 +87,13 @@ PITCHES: dict[str, str] = {
     "-5Hz": "⬇️ Past",
     "+0Hz": "➡️ Normal",
     "+5Hz": "⬆️ Balan",
+}
+
+LANGUAGES: dict[str, str] = {
+    "auto": "🌐 Avtomatik (matnga qarab)",
+    "uz": "🇺🇿 O'zbek",
+    "ru": "🇷🇺 Rus (kirill)",
+    "en": "🇬🇧 Ingliz",
 }
 
 # ------------------------------------------------- server (webhook) sozlamalari
@@ -165,25 +173,40 @@ async def db_init() -> None:
     await asyncio.to_thread(
         _db_exec,
         "CREATE TABLE IF NOT EXISTS user_prefs ("
-        "user_id INTEGER PRIMARY KEY, voice TEXT, rate TEXT, pitch TEXT)",
+        "user_id INTEGER PRIMARY KEY, voice TEXT, rate TEXT, pitch TEXT, lang TEXT)",
     )
+    # eski bazalarga lang ustunini qo'shish (migratsiya)
+    try:
+        await asyncio.to_thread(_db_exec, "ALTER TABLE user_prefs ADD COLUMN lang TEXT")
+    except sqlite3.OperationalError:
+        pass  # ustun allaqachon mavjud
 
 
 async def load_all_prefs() -> None:
-    rows = await asyncio.to_thread(_db_exec, "SELECT user_id, voice, rate, pitch FROM user_prefs")
-    for uid, v, r, p in (rows or []):
+    rows = await asyncio.to_thread(
+        _db_exec, "SELECT user_id, voice, rate, pitch, lang FROM user_prefs"
+    )
+    for uid, v, r, pi, lang in (rows or []):
         user_voice[uid] = v or DEFAULT_VOICE
         user_rate[uid] = r or DEFAULT_RATE
-        user_pitch[uid] = p or DEFAULT_PITCH
+        user_pitch[uid] = pi or DEFAULT_PITCH
+        user_lang[uid] = lang or DEFAULT_LANG
 
 
-async def db_save(user_id: int, voice: str | None = None, rate: str | None = None, pitch: str | None = None) -> None:
+async def db_save(
+    user_id: int,
+    voice: str | None = None,
+    rate: str | None = None,
+    pitch: str | None = None,
+    lang: str | None = None,
+) -> None:
     await asyncio.to_thread(
         _db_exec,
-        "INSERT INTO user_prefs (user_id, voice, rate, pitch) VALUES (?,?,?,?) "
+        "INSERT INTO user_prefs (user_id, voice, rate, pitch, lang) VALUES (?,?,?,?,?) "
         "ON CONFLICT(user_id) DO UPDATE SET "
-        "voice=COALESCE(?, voice), rate=COALESCE(?, rate), pitch=COALESCE(?, pitch)",
-        (user_id, voice, rate, pitch, voice, rate, pitch),
+        "voice=COALESCE(?, voice), rate=COALESCE(?, rate), pitch=COALESCE(?, pitch), "
+        "lang=COALESCE(?, lang)",
+        (user_id, voice, rate, pitch, lang, voice, rate, pitch, lang),
     )
 
 
@@ -191,6 +214,7 @@ async def db_save(user_id: int, voice: str | None = None, rate: str | None = Non
 user_voice: dict[int, str] = {}
 user_rate: dict[int, str] = {}
 user_pitch: dict[int, str] = {}
+user_lang: dict[int, str] = {}
 last_request: dict[int, float] = {}
 slot = asyncio.Semaphore(MAX_PARALLEL)
 active_jobs: dict[int, asyncio.Task] = {}   # foydalanuvchi bo'yicha davom etayotgan ish
@@ -207,6 +231,7 @@ TEXT_START = (
     "/ovoz — ovozni tanlash (erkak / ayol)\n"
     "/tezlik — ovoz tezligini sozlash\n"
     "/ton — ovoz tonini sozlash\n"
+    "/til — tilni tanlash (avtomatik / o'zbek / rus / ingliz)\n"
     "/yordam — yordam\n\n"
     "Fayl yuborish: .txt, .docx, .pdf fayllarni ham qabul qilaman.\n\n"
     "O'zbek, rus va ingliz tilidagi matnni ham o'qiy olaman (ovoz avtomatik moslashadi).\n\n"
@@ -222,7 +247,8 @@ TEXT_HELP = (
     "5. Tezlikni sozlash: /tezlik\n"
     "6. Tonni sozlash: /ton\n"
     "7. Fayl yuborish: .txt, .docx, .pdf\n"
-    "8. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
+    "8. Tilni qo'lda tanlash: /til\n"
+    "9. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
     "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
@@ -258,40 +284,100 @@ EN_WORDS = frozenset(
 )
 
 
+# O'zbek va ingliz tilini ajratish uchun so'zlar va qo'shimchalar.
+UZ_WORDS = frozenset(
+    """
+    va bu uchun bilan ham emas bor men sen biz siz ular qanday nima kerak keyin
+    juda deb salom rahmat yaxshi hamma hammasi menga sizga bizga endi lekin
+    chunki shu shuning ularning bolgan bogan boshqa yana faqat qalaysan
+    qayerda nechta qancha nimaga kim
+    """.split()
+)
+EN_WORDS = frozenset(
+    """
+    the and is are was were of to in it you i that this for with on be have has
+    had not but they we he she his her him my your from at as an or by will
+    would can could should do does did been there their what when where who
+    how all just about into more also than then so if no yes one two thank
+    thanks hello hi please good morning evening night today tomorrow time day
+    name world new like love want need know see fine great nice sorry welcome
+    help work home school water food book friend family mother father brother
+    sister child children man woman people year week month hour minute money
+    city country language english uzbek russian right left again always never
+    maybe here now let us our because while both each other some any much many
+    very only even still well back down up out off over under between through
+    after before during without around against why story once long ago
+    """.split()
+)
+
+# Qo'shimchalar: avval o'zbekchani tekshiramiz, mos kelsa inglizcha hisoblanmaydi.
+UZ_SUFFIXES = (
+    "lar", "ning", "dan", "ga", "da", "ni", "miz", "siz", "im", "si", "dagi",
+    "ding", "gan", "man", "san", "yap", "moq", "qan", "dir", "mi",
+)
+EN_SUFFIXES = ("ing", "tion", "sion", "ed", "ly", "ous", "ive", "ness", "ment", "ful", "ally")
+
+
+def _language_scores(text: str) -> tuple[float, float]:
+    """Matn uchun (o'zbek, ingliz) baholarini hisoblaydi."""
+    low = text.lower()
+    for apos in ("\u02bb", "\u2018", "\u2019", "`"):
+        low = low.replace(apos, "'")
+
+    uz = 0.0
+    en = 0.0
+    for w in _re.findall(r"[a-z']+", low):
+        if w in UZ_WORDS:
+            uz += 2
+        if w in EN_WORDS:
+            en += 2
+        if len(w) > 2:
+            if w.endswith(UZ_SUFFIXES):
+                uz += 0.6
+            elif w.endswith(EN_SUFFIXES):
+                en += 0.8
+
+    # o' / g' — o'zbek lotin yozuvining aniq belgisi
+    uz += 2.5 * len(_re.findall(r"[a-z][og]'", low))
+    # ingliz tiliga xos harf birikmalari
+    en += 0.8 * len(_re.findall(r"th|wh|gh|ck|qu|ee|oo", low))
+    # yakka "c" va "w" o'zbek lotin yozuvida deyarli uchramaydi (ch dan tashqari)
+    en += 0.8 * len(_re.findall(r"c(?!h)", low))
+    en += 0.6 * len(_re.findall(r"w", low))
+    return uz, en
+
+
 def detect_language(text: str) -> str:
     """Matn tilini aniqlaydi: "cyrillic", "en" yoki "uz"."""
     letters = [ch for ch in text if ch.isalpha()]
     if not letters:
         return "uz"
-    cyr = sum(1 for ch in letters if "Ѐ" <= ch <= "ӿ")
+    cyr = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
     if cyr / len(letters) > 0.5:
         return "cyrillic"
 
-    low = text.lower()
-    for apos in ("ʻ", "‘", "’", "`"):
-        low = low.replace(apos, "'")
-    words = _re.findall(r"[a-z']+", low)
-    if not words:
-        return "uz"
-
-    uz = sum(1 for w in words if w in UZ_WORDS)
-    en = sum(1 for w in words if w in EN_WORDS)
-    if _re.search(r"[og]'", low):  # o' / g' — o'zbek lotin yozuvining belgisi
-        uz += 2
-    if en >= 2 and en > uz:
+    uz_score, en_score = _language_scores(text)
+    if en_score > uz_score:
         return "en"
     return "uz"
 
 
-def pick_voice_codes(voice_key: str, text: str) -> list[str]:
+def pick_voice_codes(voice_key: str, text: str, lang_pref: str = DEFAULT_LANG) -> list[str]:
     """Matn tiliga mos ovozlar zanjirini qaytaradi.
 
-    Edge TTS o'zbek ovozi kirill va ingliz matnini yaxshi o'qimaydi, shuning
-    uchun tilga qarab ovoz almashtiriladi. Xizmat bir ovozni yopsa, ro'yxatdagi
-    keyingi ovoz sinaladi.
+    Qo'lda tanlangan til ("uz", "ru", "en") bo'lsa aniqlash o'tkazib
+    yuboriladi; "auto" bo'lsa matn tiliga qarab tanlanadi.
     """
     uz_code, cyr_code, _label = VOICES[voice_key]
-    lang = detect_language(text)
+    if lang_pref == "en":
+        lang = "en"
+    elif lang_pref == "ru":
+        lang = "cyrillic"
+    elif lang_pref == "uz":
+        lang = "uz"
+    else:
+        lang = detect_language(text)
+
     if lang == "cyrillic":
         return [cyr_code, *CYRILLIC_FALLBACKS.get(voice_key, ())]
     if lang == "en":
@@ -309,12 +395,23 @@ def pitch_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def get_prefs(user_id: int) -> tuple[str, str, str]:
+def lang_keyboard() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"lang:{key}")] for key, label in LANGUAGES.items()]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_prefs(user_id: int) -> tuple[str, str, str, str]:
     if user_id not in user_voice:
         user_voice[user_id] = DEFAULT_VOICE
         user_rate[user_id] = DEFAULT_RATE
         user_pitch[user_id] = DEFAULT_PITCH
-    return user_voice[user_id], user_rate[user_id], user_pitch[user_id]
+        user_lang[user_id] = DEFAULT_LANG
+    return (
+        user_voice[user_id],
+        user_rate[user_id],
+        user_pitch[user_id],
+        user_lang.get(user_id, DEFAULT_LANG),
+    )
 
 
 import re as _re
@@ -481,7 +578,7 @@ async def cmd_help(message: Message) -> None:
 @router.message(Command("ovoz"))
 async def cmd_voice(message: Message) -> None:
     uid = message.from_user.id
-    voice_key, _rate, _pitch = get_prefs(uid)
+    voice_key, _rate, _pitch, _lang = get_prefs(uid)
     await message.answer(
         f"Hozirgi ovoz: <b>{VOICES[voice_key][2]}</b>\n\nBoshqa ovozni tanlang:",
         reply_markup=voice_keyboard(),
@@ -491,7 +588,7 @@ async def cmd_voice(message: Message) -> None:
 @router.message(Command("tezlik"))
 async def cmd_rate(message: Message) -> None:
     uid = message.from_user.id
-    _voice, rate, _pitch = get_prefs(uid)
+    _voice, rate, _pitch, _lang = get_prefs(uid)
     label = RATES.get(rate, rate)
     await message.answer(
         f"Hozirgi tezlik: <b>{label}</b>\n\nYangi tezlikni tanlang:",
@@ -502,7 +599,7 @@ async def cmd_rate(message: Message) -> None:
 @router.message(Command("ton"))
 async def cmd_pitch(message: Message) -> None:
     uid = message.from_user.id
-    _voice, _rate, pitch = get_prefs(uid)
+    _voice, _rate, pitch, _lang = get_prefs(uid)
     label = PITCHES.get(pitch, pitch)
     await message.answer(
         f"Hozirgi ton: <b>{label}</b>\n\nYangi tonni tanlang:",
@@ -558,6 +655,34 @@ async def on_pitch_pick(callback: CallbackQuery) -> None:
     )
 
 
+@router.message(Command("til", "lang"))
+async def cmd_lang(message: Message) -> None:
+    uid = message.from_user.id
+    _voice, _rate, _pitch, lang = get_prefs(uid)
+    await message.answer(
+        f"Hozirgi rejim: <b>{LANGUAGES.get(lang, LANGUAGES[DEFAULT_LANG])}</b>\n\n"
+        "Tilni qo'lda tanlang yoki avtomatik qoldiring "
+        "(avtomatik rejimda til matndan aniqlanadi):",
+        reply_markup=lang_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("lang:"))
+async def on_lang_pick(callback: CallbackQuery) -> None:
+    val = (callback.data or "").split(":", 1)[1]
+    if val not in LANGUAGES:
+        await callback.answer("Bunday til yo'q", show_alert=True)
+        return
+    uid = callback.from_user.id
+    user_lang[uid] = val
+    get_prefs(uid)
+    await db_save(uid, lang=val)
+    await callback.answer("Til almashtirildi ✅")
+    await callback.message.edit_text(
+        f"Tanlangan til: <b>{LANGUAGES[val]}</b>\n\nEndi matn yuboring."
+    )
+
+
 # ------------------------------------------------------------------ asosiy ish
 
 async def _render_chunks(
@@ -568,6 +693,7 @@ async def _render_chunks(
     voice_key: str,
     rate: str,
     pitch: str,
+    lang: str = DEFAULT_LANG,
 ) -> None:
     """Bo'laklarni ketma-ket ovozga aylantirib yuboradi (fonda ishlaydi)."""
     total = len(chunks)
@@ -575,7 +701,7 @@ async def _render_chunks(
         mp3: Path | None = None
         ogg: Path | None = None
         prefix = f"({i}/{total})" if total > 1 else ""
-        voice_codes = pick_voice_codes(voice_key, chunk)
+        voice_codes = pick_voice_codes(voice_key, chunk, lang)
         used_voice = voice_codes[0]
         try:
             async with slot:
@@ -635,7 +761,7 @@ async def process_text(message: Message, text: str) -> None:
         return
 
     last_request[user_id] = now
-    voice_key, rate, pitch = get_prefs(user_id)
+    voice_key, rate, pitch, lang = get_prefs(user_id)
 
     chunks = split_chunks(text, MAX_CHARS)
     total = len(chunks)
@@ -649,7 +775,7 @@ async def process_text(message: Message, text: str) -> None:
     if bot is None:  # amalda bo'lmaydi, xavfsizlik uchun
         return
     task = asyncio.create_task(
-        _render_chunks(bot, message.chat.id, user_id, chunks, voice_key, rate, pitch)
+        _render_chunks(bot, message.chat.id, user_id, chunks, voice_key, rate, pitch, lang)
     )
     active_jobs[user_id] = task
 
