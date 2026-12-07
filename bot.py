@@ -164,7 +164,30 @@ log = logging.getLogger("ovoz-bot")
 router = Router()
 
 # --------------------------------------------------------- persistent prefs (SQLite)
-DB_PATH = BASE_DIR / "bot_data.db"
+def _resolve_data_dir() -> Path:
+    """Baza saqlanadigan papka.
+
+    Railway volume `/data` ga ulangan bo'lsa, baza o'sha yerda turadi va
+    qayta deploy qilinganda (konteyner yangilanganda) o'chib ketmaydi.
+    Volume bo'lmasa loyiha papkasiga qaytamiz.
+    """
+    candidates: list[Path] = []
+    env_dir = (os.getenv("DATA_DIR") or "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.extend([Path("/data"), BASE_DIR])
+    for path in candidates:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            continue
+        if os.access(path, os.W_OK):
+            return path
+    return BASE_DIR
+
+
+DATA_DIR = _resolve_data_dir()
+DB_PATH = DATA_DIR / "bot_data.db"
 
 
 def _db_exec(sql: str, params: tuple = ()) -> list | None:
@@ -393,6 +416,18 @@ def pick_voice_codes(voice_key: str, text: str, lang_pref: str = DEFAULT_LANG) -
     if lang == "en":
         return [*ENGLISH_VOICES.get(voice_key, ()), uz_code]
     return [uz_code]
+
+
+def prosody_for(voice_codes: list[str], rate: str, pitch: str) -> tuple[str, str]:
+    """Ovozga mos tezlik va tonni qaytaradi.
+
+    Ingliz ovozlari foydalanuvchi tanlagan +50%/+5Hz kabi sozlamalarda
+    sun'iy eshitiladi, shu sabab ingliz matn doim neytral (+0%/+0Hz)
+    ohangda o'qiladi. Boshqa tillarda tanlov saqlanadi.
+    """
+    if voice_codes and voice_codes[0].startswith("en-"):
+        return DEFAULT_RATE, DEFAULT_PITCH
+    return rate, pitch
 
 
 def rate_keyboard() -> InlineKeyboardMarkup:
@@ -713,10 +748,11 @@ async def _render_chunks(
         prefix = f"({i}/{total})" if total > 1 else ""
         voice_codes = pick_voice_codes(voice_key, chunk, lang)
         used_voice = voice_codes[0]
+        chunk_rate, chunk_pitch = prosody_for(voice_codes, rate, pitch)
         try:
             async with slot:
                 await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
-                mp3, used_voice = await synthesize(chunk, voice_codes, rate, pitch)
+                mp3, used_voice = await synthesize(chunk, voice_codes, chunk_rate, chunk_pitch)
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
@@ -730,7 +766,10 @@ async def _render_chunks(
                     performer="Edge TTS",
                     caption=caption,
                 )
-            log.info("OK user=%s chunk=%d/%d chars=%d voice=%s", user_id, i, total, len(chunk), used_voice)
+            log.info(
+                "OK user=%s chunk=%d/%d chars=%d voice=%s rate=%s pitch=%s",
+                user_id, i, total, len(chunk), used_voice, chunk_rate, chunk_pitch,
+            )
 
         except asyncio.TimeoutError:
             await bot.send_message(chat_id, f"Ovoz yaratish cho'zilib ketdi. {prefix}".strip())
@@ -849,7 +888,14 @@ def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Applicatio
     path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
 
     async def health(_request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "bot": f"@{username}", "mode": "webhook"})
+        return web.json_response({
+            "ok": True,
+            "bot": f"@{username}",
+            "mode": "webhook",
+            "db": str(DB_PATH),
+            "prefs": len(user_lang),
+            "db_mtime": int(DB_PATH.stat().st_mtime) if DB_PATH.exists() else None,
+        })
 
     app = web.Application()
     SimpleRequestHandler(
@@ -929,6 +975,7 @@ async def main() -> None:
 
     await db_init()
     await load_all_prefs()
+    log.info("Baza: %s | saqlangan sozlamalar: %d", DB_PATH, len(user_lang))
 
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode="HTML"))
     dp = Dispatcher()
