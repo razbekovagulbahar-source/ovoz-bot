@@ -541,11 +541,11 @@ async def process_text(message: Message, text: str) -> None:
     text = _sanitize_text((text or "").strip())
 
     if len(text) < 2:
-        await message.reply("Iltimos, ovozga aylantirish uchun matn yozing 🙂")
+        await message.answer("Iltimos, ovozga aylantirish uchun matn yozing 🙂")
         return
 
     if len(text) > MAX_TOTAL_CHARS:
-        await message.reply(
+        await message.answer(
             f"Matn juda uzun ({len(text)} belgi). Iltimos, {MAX_TOTAL_CHARS} belgidan "
             "qisqaroq qiling."
         )
@@ -553,12 +553,12 @@ async def process_text(message: Message, text: str) -> None:
 
     now = time.monotonic()
     if now - last_request.get(user_id, 0.0) < COOLDOWN_SEC:
-        await message.reply("Biroz sekinroq 🙂 Oldingi ovoz tugashini kuting.")
+        await message.answer("Biroz sekinroq 🙂 Oldingi ovoz tugashini kuting.")
         return
 
     running = active_jobs.get(user_id)
     if running is not None and not running.done():
-        await message.reply("Oldingi matningiz hali ovozga aylantirilmoqda 🙂 Tugashini kuting.")
+        await message.answer("Oldingi matningiz hali ovozga aylantirilmoqda 🙂 Tugashini kuting.")
         return
 
     last_request[user_id] = now
@@ -567,7 +567,7 @@ async def process_text(message: Message, text: str) -> None:
     chunks = split_chunks(text, MAX_CHARS)
     total = len(chunks)
     if total > 1:
-        await message.reply(
+        await message.answer(
             f"⏳ Matn {total} qismga bo'lindi ({len(text)} belgi) — ovozlar ketma-ket yuboriladi."
         )
 
