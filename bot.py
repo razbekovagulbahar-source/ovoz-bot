@@ -570,20 +570,10 @@ def _install_ssml_lang_patch() -> bool:
         lang = _SSML_LANG.get()
         if not lang or not isinstance(ssml, str):
             return ssml
-        ssml = ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
-        # Faqat umumiy xml:lang yetarli emas: multilingual ovoz ba'zi gaplarni
-        # o'zicha ingliz deb o'qib yuboradi. Matnni hujjatlashtirilgan
-        # <lang xml:lang='...'> ichiga olsak, til qat'iy belgilanadi va talaffuz
-        # ruscha bo'lib qoladi.
-        voice_open = ssml.find("<voice ")
-        voice_body = ssml.find(">", voice_open)
-        voice_close = ssml.rfind("</voice>")
-        if voice_open != -1 and voice_body != -1 and voice_close > voice_body:
-            ssml = (
-                f"{ssml[:voice_body + 1]}<lang xml:lang='{lang}'>"
-                f"{ssml[voice_body + 1:voice_close]}</lang>{ssml[voice_close:]}"
-            )
-        return ssml
+        # Faqat ildiz xml:lang almashtiriladi. <lang>/<break>/ichki <prosody>
+        # kabi qo'shimcha teglar bepul endpoint tomonidan rad etiladi (ulanish
+        # 1007 xato bilan yopiladi), shu sabab ular qo'shilmaydi.
+        return ssml.replace("xml:lang='en-US'", f"xml:lang='{lang}'", 1)
 
     try:
         module.mkssml = patched
@@ -609,6 +599,7 @@ async def synthesize(
     rate: str = DEFAULT_RATE,
     pitch: str = DEFAULT_PITCH,
     ssml_lang: str | None = None,
+    volume: str = "+0%",
 ) -> tuple[Path, str]:
     """Matnni mp3 faylga aylantiradi va ishlatilgan ovozni qaytaradi.
 
@@ -629,7 +620,9 @@ async def synthesize(
             out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
             token = _SSML_LANG.set(attempt_lang) if _SSML_PATCH_OK and attempt_lang else None
             try:
-                communicate = edge_tts.Communicate(text=text, voice=voice, rate=rate, pitch=pitch)
+                communicate = edge_tts.Communicate(
+                    text=text, voice=voice, rate=rate, pitch=pitch, volume=volume
+                )
                 await asyncio.wait_for(communicate.save(str(out)), timeout=timeout)
                 if not out.exists() or out.stat().st_size < 800:
                     out.unlink(missing_ok=True)
@@ -651,6 +644,174 @@ async def synthesize(
     if last_exc is not None:
         raise last_exc
     raise RuntimeError("Ovoz yaratilmadi")
+
+
+# ------------------------------------------------------- ruscha emotsiya bilan
+# Bepul Edge endpoint SSML ichida faqat tashqi <prosody> ni qabul qiladi:
+# <lang>, <break>, ichki <prosody> yoki <mstts:express-as> yuborilsa ulanish
+# 1007 xato bilan yopiladi (tekshirilgan). Shu sabab emotsiya boshqacha
+# beriladi: matn gaplarga bo'linadi, har bir gap ma'nosiga qarab biroz tezroq/
+# sekinroq, balandroq/pastroq o'qiladi, keyin bo'laklar bitta faylga ulanadi.
+RU_EMOTION_WORDS: dict[str, tuple[str, ...]] = {
+    "happy": (
+        "рад", "радост", "отличн", "прекрасн", "супер", "класс", "здоров",
+        "любл", "счаст", "ура", "поздрав", "спасибо", "молодц", "приятн",
+        "хорош", "восхит", "обожа",
+    ),
+    "sad": (
+        "грустн", "печальн", "жаль", "жалко", "увы", "извин", "прости",
+        "прощай", "потеря", "скучн", "устал", "болит", "плохо", "тяжело",
+        "одинок", "больно", "несчаст",
+    ),
+    "angry": (
+        "ненавиж", "бесит", "достало", "злюсь", "злит", "отврат", "надоел",
+        "хватит", "оскорб",
+    ),
+}
+# emotsiya -> (tezlik %, ton Hz, ovoz balandligi %)
+RU_EMOTION_PROFILE: dict[str, tuple[int, int, int]] = {
+    "happy": (8, 6, 8),
+    "sad": (-12, -5, -8),
+    "angry": (10, 4, 12),
+    "question": (-5, 6, 0),
+    "exclaim": (6, 4, 6),
+    "neutral": (0, 0, 0),
+}
+MAX_RU_SEGMENTS = 4      # bitta xabar uchun eng ko'p ohang bo'lagi (kechikish chegarasi)
+
+
+def _sentence_split(text: str) -> list[str]:
+    return [p for p in _re.split(r"(?<=[.!?…])\s+", text.strip()) if p.strip()]
+
+
+def _ru_emotion_of(sentence: str) -> str:
+    """Gap ohangini aniqlaydi: so'zlar -> savol/undov -> neytral."""
+    low = sentence.lower()
+    for name in ("angry", "sad", "happy"):
+        if any(stem in low for stem in RU_EMOTION_WORDS[name]):
+            return name
+    if "?" in sentence:
+        return "question"
+    if "!" in sentence:
+        return "exclaim"
+    return "neutral"
+
+
+def _shifted_percent(base: str, delta: int, limit: int) -> str:
+    m = _re.fullmatch(r"\s*([+-]?)(\d+)\s*%\s*", base or "")
+    n = 0 if not m else int(m.group(2)) * (-1 if m.group(1) == "-" else 1)
+    return f"{max(-limit, min(limit, n + delta)):+d}%"
+
+
+def _shifted_hz(base: str, delta: int, limit: int) -> str:
+    m = _re.fullmatch(r"\s*([+-]?)(\d+)\s*Hz\s*", base or "")
+    n = 0 if not m else int(m.group(2)) * (-1 if m.group(1) == "-" else 1)
+    return f"{max(-limit, min(limit, n + delta)):+d}Hz"
+
+
+def russian_emotion_segments(
+    text: str, rate: str, pitch: str
+) -> list[tuple[str, str, str, str]]:
+    """Matnni ohang bo'laklariga bo'ladi: (matn, tezlik, ton, balandlik)."""
+    sentences = _sentence_split(text)
+    if len(sentences) < 2 or len(text) < 40:
+        return [(text, rate, pitch, "+0%")]
+
+    groups: list[list] = []  # [emotsiya, [gaplar]]
+    for sentence in sentences:
+        emo = _ru_emotion_of(sentence)
+        if groups and groups[-1][0] == emo:
+            groups[-1][1].append(sentence)
+        else:
+            groups.append([emo, [sentence]])
+    # Juda ko'p bo'lak so'rovni sekinlashtiradi: oxirgilarini birlashtiramiz.
+    while len(groups) > MAX_RU_SEGMENTS:
+        _emo, tail = groups.pop()
+        groups[-1][1].extend(tail)
+
+    segments: list[tuple[str, str, str, str]] = []
+    for emo, parts in groups:
+        d_rate, d_pitch, d_volume = RU_EMOTION_PROFILE.get(
+            emo, RU_EMOTION_PROFILE["neutral"]
+        )
+        segments.append(
+            (
+                " ".join(parts),
+                _shifted_percent(rate, d_rate, 25),
+                _shifted_hz(pitch, d_pitch, 14),
+                _shifted_percent("+0%", d_volume, 20),
+            )
+        )
+    return segments
+
+
+async def _concat_mp3(parts: list[Path]) -> Path | None:
+    """Bo'laklarni bitta mp3 ga ulaydi (ffmpeg bo'lmasa None)."""
+    if not FFMPEG or len(parts) < 2:
+        return None
+    out = TMP_DIR / f"tts_{time.time_ns()}.mp3"
+    n = len(parts)
+    args = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y"]
+    for part in parts:
+        args += ["-i", str(part)]
+    chain = "".join(f"[{i}:a]" for i in range(n)) + f"concat=n={n}:v=0:a=1[out]"
+    args += [
+        "-filter_complex", chain, "-map", "[out]",
+        "-c:a", "libmp3lame", "-b:a", "64k", "-ar", "24000", "-ac", "1",
+        str(out),
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _stdout, stderr = await proc.communicate()
+    except OSError as exc:
+        log.warning("ffmpeg birlashtira olmadi: %s", exc)
+        return None
+    if proc.returncode == 0 and out.exists() and out.stat().st_size > 800:
+        return out
+    log.warning("Birlashtirish xatosi: %s", (stderr or b"").decode("utf-8", "ignore")[:200])
+    cleanup(out)
+    return None
+
+
+async def synthesize_emotional(
+    text: str,
+    voices: list[str] | str,
+    rate: str = DEFAULT_RATE,
+    pitch: str = DEFAULT_PITCH,
+    ssml_lang: str | None = None,
+) -> tuple[Path, str]:
+    """Ruscha matnni emotsiya bilan o'qiydi.
+
+    Har bir gap ohangi bilan alohida yaratiladi va bitta faylga ulanadi.
+    Biror qadam ishlamasa (ffmpeg yo'q, ulanish uzildi), oddiy usulga
+    qaytiladi — foydalanuvchi baribir ovoz oladi.
+    """
+    segments = russian_emotion_segments(text, rate, pitch)
+    if len(segments) < 2 or not FFMPEG:
+        return await synthesize(text, voices, rate, pitch, ssml_lang)
+
+    parts: list[Path] = []
+    used_voice: str | None = None
+    try:
+        for seg_text, seg_rate, seg_pitch, seg_volume in segments:
+            seg_voices: list[str] | str = [used_voice] if used_voice else voices
+            part, voice = await synthesize(
+                seg_text, seg_voices, seg_rate, seg_pitch, ssml_lang, seg_volume
+            )
+            used_voice = used_voice or voice
+            parts.append(part)
+        merged = await _concat_mp3(parts)
+        if merged is not None:
+            return merged, used_voice or str(voices)
+        log.warning("Emotsiyali o'qish birlashtirilmadi, oddiy usulga qaytildi")
+        return await synthesize(text, voices, rate, pitch, ssml_lang)
+    finally:
+        for part in parts:
+            cleanup(part)
 
 
 async def to_voice_note(src: Path) -> Path | None:
@@ -890,9 +1051,14 @@ async def _render_chunks(
         try:
             async with slot:
                 await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
-                mp3, used_voice = await synthesize(
-                    chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
-                )
+                if kind == "ru":
+                    mp3, used_voice = await synthesize_emotional(
+                        chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
+                    )
+                else:
+                    mp3, used_voice = await synthesize(
+                        chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
+                    )
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
