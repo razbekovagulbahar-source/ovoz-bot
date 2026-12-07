@@ -65,6 +65,12 @@ CYRILLIC_FALLBACKS: dict[str, tuple[str, ...]] = {
     "sardor": ("ru-RU-DmitryNeural", "uk-UA-OstapNeural"),
     "madina": ("ru-RU-SvetlanaNeural", "uk-UA-PolinaNeural"),
 }
+# Ingliz matn uchun ovozlar (birinchisi ishlamasa keyingisi sinaladi).
+ENGLISH_VOICES: dict[str, tuple[str, ...]] = {
+    "sardor": ("en-US-GuyNeural", "en-US-BrianNeural"),
+    "madina": ("en-US-AriaNeural", "en-US-JennyNeural"),
+}
+
 DEFAULT_VOICE = "sardor"
 DEFAULT_RATE = "+0%"
 DEFAULT_PITCH = "+0Hz"
@@ -194,7 +200,7 @@ active_jobs: dict[int, asyncio.Task] = {}   # foydalanuvchi bo'yicha davom etayo
 
 TEXT_START = (
     "<b>Salom! Men Ovoz Botman</b> 🎙\n\n"
-    "Menga <b>istalgan matnni</b> yozib yuboring — men uni o'zbek tilida ovozga "
+    "Menga <b>istalgan matnni</b> yozib yuboring — men uni ovozga "
     "aylantirib, ovozli xabar qilib qaytaraman.\n\n"
     "Misol uchun: <i>Assalomu alaykum! Bugun havo juda issiq.</i>\n\n"
     "Buyruqlar:\n"
@@ -203,7 +209,7 @@ TEXT_START = (
     "/ton — ovoz tonini sozlash\n"
     "/yordam — yordam\n\n"
     "Fayl yuborish: .txt, .docx, .pdf fayllarni ham qabul qilaman.\n\n"
-    "Rus tilidagi matnni ham o'qiy olaman (ovoz avtomatik moslashadi).\n\n"
+    "O'zbek, rus va ingliz tilidagi matnni ham o'qiy olaman (ovoz avtomatik moslashadi).\n\n"
     "Bot mutlaqo bepul — hech qanday to'lov yoki kalit kerak emas."
 )
 
@@ -216,7 +222,7 @@ TEXT_HELP = (
     "5. Tezlikni sozlash: /tezlik\n"
     "6. Tonni sozlash: /ton\n"
     "7. Fayl yuborish: .txt, .docx, .pdf\n"
-    "8. Ruscha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
+    "8. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
     "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
@@ -233,19 +239,63 @@ def voice_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def pick_voice_codes(voice_key: str, text: str) -> list[str]:
-    """Matn kirill bo'lsa kirill ovozlarini, aks holda o'zbek ovozini tanlaydi.
+# O'zbek va ingliz tilini ajratish uchun eng ko'p uchraydigan so'zlar.
+UZ_WORDS = frozenset(
+    """
+    va bu uchun bilan ham emas bor men sen biz siz ular qanday nima kerak keyin
+    juda deb salom rahmat yaxshi hamma hammasi menga sizga bizga endi lekin
+    chunki shu shuning ularning bolgan bogan boshqa yana faqat
+    """.split()
+)
+EN_WORDS = frozenset(
+    """
+    the and is are was were of to in it you that this for with on be have has
+    had not but they we he she his her my your from at as an or by will would
+    can could should do does did been there their what when where who how all
+    just about into more also than then so if no yes one two thank thanks
+    hello please good today time day name world new like want need know see
+    """.split()
+)
 
-    Edge TTS o'zbek ovozi kirill (rus) matnini o'qiy olmaydi — bo'sh audio
-    qaytaradi. Shuning uchun skriptga qarab ovoz avtomatik almashtiriladi va
-    xizmat bir ovozni yopsa, ro'yxatdagi keyingisi sinaladi.
+
+def detect_language(text: str) -> str:
+    """Matn tilini aniqlaydi: "cyrillic", "en" yoki "uz"."""
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return "uz"
+    cyr = sum(1 for ch in letters if "Ѐ" <= ch <= "ӿ")
+    if cyr / len(letters) > 0.5:
+        return "cyrillic"
+
+    low = text.lower()
+    for apos in ("ʻ", "‘", "’", "`"):
+        low = low.replace(apos, "'")
+    words = _re.findall(r"[a-z']+", low)
+    if not words:
+        return "uz"
+
+    uz = sum(1 for w in words if w in UZ_WORDS)
+    en = sum(1 for w in words if w in EN_WORDS)
+    if _re.search(r"[og]'", low):  # o' / g' — o'zbek lotin yozuvining belgisi
+        uz += 2
+    if en >= 2 and en > uz:
+        return "en"
+    return "uz"
+
+
+def pick_voice_codes(voice_key: str, text: str) -> list[str]:
+    """Matn tiliga mos ovozlar zanjirini qaytaradi.
+
+    Edge TTS o'zbek ovozi kirill va ingliz matnini yaxshi o'qimaydi, shuning
+    uchun tilga qarab ovoz almashtiriladi. Xizmat bir ovozni yopsa, ro'yxatdagi
+    keyingi ovoz sinaladi.
     """
     uz_code, cyr_code, _label = VOICES[voice_key]
-    letters = [ch for ch in text if ch.isalpha()]
-    if letters:
-        cyr = sum(1 for ch in letters if "\u0400" <= ch <= "\u04ff")
-        if cyr / len(letters) > 0.5:
-            return [cyr_code, *CYRILLIC_FALLBACKS.get(voice_key, ())]
+    lang = detect_language(text)
+    if lang == "cyrillic":
+        return [cyr_code, *CYRILLIC_FALLBACKS.get(voice_key, ())]
+    if lang == "en":
+        return [*ENGLISH_VOICES.get(voice_key, ()), uz_code]
     return [uz_code]
 
 
