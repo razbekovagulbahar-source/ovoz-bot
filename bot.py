@@ -769,6 +769,46 @@ RU_EMOTION_WORDS: dict[str, tuple[str, ...]] = {
         "хватит", "оскорб",
     ),
 }
+
+# O'zbekcha va inglizcha emotsiya so'zlari (ildizlar). Ruscha uchun RU_EMOTION_WORDS ishlatiladi.
+UZ_EMOTION_WORDS: dict[str, tuple[str, ...]] = {
+    "happy": (
+        "yaxshi", "zo'r", "ajoyib", "rahmat", "barakalla", "tabrik", "quvon",
+        "super", "zo'r", "baxt", "xursand", "marhamat", "alo", "zor", "rahat",
+    ),
+    "sad": (
+        "afsus", "kechir", "uzr", "yomon", "qiyin", "og'ir", "achinarli",
+        "tushkun", "yig'la", "yolg'iz", "xafa", "noroz", "alam", "dard",
+    ),
+    "angry": (
+        "nafrat", "jahl", "bezor", "g'azab", "yomon", "yaramas", "bema'ni",
+        "to'xta", "bas", "qahar", "g'azablan", "jirkan",
+    ),
+}
+
+EN_EMOTION_WORDS: dict[str, tuple[str, ...]] = {
+    "happy": (
+        "great", "awesome", "wonderful", "amazing", "thanks", "thank", "love",
+        "happy", "congrat", "excellent", "fantastic", "joy", "glad", "super",
+        "nice", "beautiful", "perfect",
+    ),
+    "sad": (
+        "sorry", "sad", "unfortunate", "miss", "lost", "alone", "pain",
+        "hurt", "regret", "apolog", "tragic", "grief", "depress", "upset",
+    ),
+    "angry": (
+        "hate", "angry", "terrible", "awful", "stupid", "idiot", "furious",
+        "annoy", "disgust", "outrage", "mad", "rage", "worst", "horrible",
+    ),
+}
+
+EMOTION_WORDS_BY_LANG: dict[str, dict[str, tuple[str, ...]]] = {
+    "ru": RU_EMOTION_WORDS,
+    "kk": RU_EMOTION_WORDS,
+    "uz": UZ_EMOTION_WORDS,
+    "en": EN_EMOTION_WORDS,
+}
+
 # emotsiya -> (tezlik %, ton Hz, ovoz balandligi %)
 # Ataylab yumshoq qiymatlar: bir gapdan ikkinchisiga o'tish sezilarli, lekin
 # sun'iy "sakrash" bo'lib eshitilmaydigan darajada.
@@ -804,16 +844,22 @@ def _sentence_split(text: str) -> list[str]:
     return [p for p in _re.split(r"(?<=[.!?…])\s+", text.strip()) if p.strip()]
 
 
-def _ru_emotion_of(sentence: str) -> tuple[str, float]:
+def _emotion_of(sentence: str, kind: str = "ru") -> tuple[str, float]:
     """Gap ohangi va kuchi: ("sad", 1.0..1.6).
 
-    Kuch gapdagi emotsional so'zlar soni va "!!" kabi belgilardan olinadi:
-    bitta "плохо" — yumshoq xafa, uchta so'z yoki "!!!" — yaqqolroq.
+    Kuch gapdagi emotsional so'zlar soni va "!!" kabi belgilardan olinadi.
+    Tilga qarab mos so'zlar ro'yxati ishlatiladi; topilmasa tinish belgilari
+    bo'yicha (savol, undov, katta harflar) ohang tanlanadi.
     """
     low = sentence.lower()
-    words = _re.findall(r"[а-яё]+", low)
+    if kind in ("ru", "kk"):
+        word_re = r"[а-яё]+"
+    else:
+        word_re = r"[a-zʻʼ'’\-]+"
+    words = _re.findall(word_re, low)
+    lang_words = EMOTION_WORDS_BY_LANG.get(kind, EMOTION_WORDS_BY_LANG["en"])
     for name in ("angry", "sad", "happy"):
-        stems = RU_EMOTION_WORDS[name]
+        stems = lang_words.get(name, ())
         hits = sum(1 for w in words if any(stem in w for stem in stems))
         if hits:
             boost = 1.0 + 0.3 * (min(hits, 3) - 1)
@@ -825,12 +871,12 @@ def _ru_emotion_of(sentence: str) -> tuple[str, float]:
     if "!" in sentence:
         return "exclaim", 1.2 if sentence.count("!") >= 2 else 1.0
     # KATTA harflar bilan yozilgan so'z urg'u bo'lib o'qiladi.
-    if _re.search(r"\b[А-ЯЁ]{3,}\b", sentence):
+    if _re.search(r"\b[А-ЯЁ]{3,}\b", sentence) or _re.search(r"\b[A-Z]{3,}\b", sentence):
         return "exclaim", 1.1
     return "neutral", 1.0
 
 
-def _ru_pause_after(text: str) -> int:
+def _pause_after(text: str) -> int:
     """Bo'lak oxiridagi belgiga qarab pauza (ms)."""
     tail = text.rstrip()
     for marks, ms in RU_PAUSES:
@@ -851,8 +897,8 @@ def _hz_int(base: str, limit: int) -> int:
     return max(-limit, min(limit, n))
 
 
-def russian_emotion_segments(
-    text: str, rate: str, pitch: str
+def emotion_segments(
+    text: str, rate: str, pitch: str, kind: str = "ru"
 ) -> list[tuple[str, str, str, str, int]]:
     """Matnni ohang bo'laklariga bo'ladi: (matn, tezlik, ton, balandlik, pauza).
 
@@ -867,7 +913,7 @@ def russian_emotion_segments(
 
     groups: list[list] = []  # [emotsiya, kuch, [gaplar]]
     for sentence in sentences:
-        emo, boost = _ru_emotion_of(sentence)
+        emo, boost = _emotion_of(sentence, kind)
         if groups and groups[-1][0] == emo:
             groups[-1][1] = max(groups[-1][1], boost)
             groups[-1][2].append(sentence)
@@ -918,7 +964,7 @@ def russian_emotion_segments(
                 f"{cur[0]:+d}%",
                 f"{cur[1]:+d}Hz",
                 f"{cur[2]:+d}%",
-                _ru_pause_after(parts[-1]),
+                _pause_after(parts[-1]),
             )
         )
     return segments
@@ -988,14 +1034,18 @@ async def synthesize_emotional(
     rate: str = DEFAULT_RATE,
     pitch: str = DEFAULT_PITCH,
     ssml_lang: str | None = None,
+    kind: str | None = None,
 ) -> tuple[Path, str]:
-    """Ruscha matnni emotsiya bilan o'qiydi.
+    """Matnni emotsiya bilan o'qiydi (barcha tillar).
 
     Har bir gap ohangi bilan alohida yaratiladi va bitta faylga ulanadi.
     Biror qadam ishlamasa (ffmpeg yo'q, ulanish uzildi), oddiy usulga
     qaytiladi — foydalanuvchi baribir ovoz oladi.
     """
-    segments = russian_emotion_segments(text, rate, pitch)
+    if kind is None:
+        k = (ssml_lang or "en-US").split("-")[0].lower()
+        kind = k if k in ("ru", "uz", "en", "kk") else "en"
+    segments = emotion_segments(text, rate, pitch, kind)
     if len(segments) < 2 or not FFMPEG:
         return await synthesize(text, voices, rate, pitch, ssml_lang)
 
@@ -1411,14 +1461,10 @@ async def _render_chunks(
                         log.warning("ElevenLabs ishlamadi, oddiy rejimga qaytildi: %s", exc)
                         used_engine = "edge"
                 if used_engine == "edge":
-                    if kind == "ru":
-                        mp3, used_voice = await synthesize_emotional(
-                            chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
-                        )
-                    else:
-                        mp3, used_voice = await synthesize(
-                            chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
-                        )
+                    mp3, used_voice = await synthesize_emotional(
+                        chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang,
+                        kind=kind,
+                    )
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
