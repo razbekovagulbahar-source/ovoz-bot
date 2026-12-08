@@ -17,6 +17,7 @@ import contextlib
 import contextvars
 import logging
 import os
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -232,6 +233,10 @@ async def db_init() -> None:
         "CREATE TABLE IF NOT EXISTS user_prefs ("
         "user_id INTEGER PRIMARY KEY, voice TEXT, rate TEXT, pitch TEXT, lang TEXT)",
     )
+    await asyncio.to_thread(
+        _db_exec,
+        "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
+    )
     # eski bazalarga lang ustunini qo'shish (migratsiya)
     try:
         await asyncio.to_thread(_db_exec, "ALTER TABLE user_prefs ADD COLUMN lang TEXT")
@@ -264,6 +269,23 @@ async def db_save(
         "voice=COALESCE(?, voice), rate=COALESCE(?, rate), pitch=COALESCE(?, pitch), "
         "lang=COALESCE(?, lang)",
         (user_id, voice, rate, pitch, lang, voice, rate, pitch, lang),
+    )
+
+
+async def db_setting_get(key: str) -> str | None:
+    """Bazadagi sozlama (masalan, bot tokeni) — volume'da saqlanadi."""
+    rows = await asyncio.to_thread(
+        _db_exec, "SELECT value FROM settings WHERE key = ?", (key,)
+    )
+    return rows[0][0] if rows else None
+
+
+async def db_setting_set(key: str, value: str) -> None:
+    await asyncio.to_thread(
+        _db_exec,
+        "INSERT INTO settings (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
     )
 
 
@@ -1031,8 +1053,22 @@ def extract_text_from_file(path: Path, name: str) -> str:
 
 # ------------------------------------------------------------------ buyruqlar
 
+OWNER_CHAT_ID: int | None = None
+
+
+async def remember_owner(message: Message) -> None:
+    """Token yangilanganda tasdiq xabari shu chatga yuboriladi."""
+    global OWNER_CHAT_ID
+    if OWNER_CHAT_ID == message.chat.id:
+        return
+    OWNER_CHAT_ID = message.chat.id
+    with contextlib.suppress(Exception):
+        await db_setting_set("owner_chat_id", str(message.chat.id))
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
+    await remember_owner(message)
     await message.answer(TEXT_START)
 
 
@@ -1267,6 +1303,7 @@ async def process_text(message: Message, text: str) -> None:
 
 @router.message(F.text)
 async def on_text(message: Message) -> None:
+    await remember_owner(message)
     text = (message.text or "").strip()
 
     if text.startswith("/"):
@@ -1316,6 +1353,108 @@ async def on_other(message: Message) -> None:
 # Token holati: /health da ko'rinadi, shunda token bekor qilingani darhol bilinadi.
 _TOKEN_STATE: dict[str, object] = {"ok": False, "error": "hali tekshirilmagan"}
 
+# Token yangilash sahifasi: token bekor qilinsa, yangi token shu yerdan kiritiladi.
+_CURRENT_BOT: Bot | None = None
+_TOKEN_PAGE_KEY = ""
+_WEBHOOK_BASE = ""
+TOKEN_FORMAT = _re.compile(r"^\d{6,}:[A-Za-z0-9_-]{30,}$")
+
+
+class _LiveBotHandler(SimpleRequestHandler):
+    """Har so'rovda joriy Bot'ni ishlatadi (token almashsa ham server to'xtamaydi)."""
+
+    async def resolve_bot(self, request: web.Request) -> Bot:
+        return _CURRENT_BOT or self.bot
+
+
+def _token_page_html(message: str = "", ok: bool = False) -> str:
+    color = "#1e8e3e" if ok else "#b3261e"
+    note = f'<p style="color:{color};font-weight:600">{message}</p>' if message else ""
+    return f"""<!doctype html><html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ovoz Bot — token yangilash</title>
+<style>body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e6edf7;margin:0;padding:24px;display:flex;justify-content:center}}
+.card{{background:#16223a;border:1px solid #26324c;border-radius:14px;padding:22px;max-width:520px;width:100%}}
+h1{{font-size:19px;margin:0 0 6px}}p{{font-size:14px;line-height:1.5;color:#b9c6da}}
+input{{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #33415e;background:#0f172a;color:#e6edf7;font-family:ui-monospace,Consolas,monospace;font-size:14px}}
+button{{margin-top:12px;width:100%;padding:12px;border:0;border-radius:10px;background:#2f6fed;color:#fff;font-size:15px;font-weight:600}}
+code{{background:#0f172a;padding:2px 5px;border-radius:5px;font-size:12px}}</style></head><body><div class="card">
+<h1>🔑 Bot tokenini yangilash</h1>
+{note}
+<p>Telegramda <b>@BotFather</b> → <code>/mybots</code> → botni tanlang → <b>API Token</b> →
+<b>Revoke current token</b>. Chiqqan yangi tokenni shu yerga qo'ying.</p>
+<form method="post">
+<input name="token" placeholder="123456789:AAH..." autocomplete="off" spellcheck="false" required>
+<button type="submit">Saqlash va ishga tushirish</button>
+</form>
+<p>Token botning o'z bazasida (<code>/data</code>) saqlanadi — keyingi deploylarda ham saqlanib qoladi.</p>
+</div></body></html>"""
+
+
+async def _owner_chat_id() -> int | None:
+    """Token tasdiq xabarini yuborish uchun egasining chat id'si."""
+    if OWNER_CHAT_ID is not None:
+        return OWNER_CHAT_ID
+    env_id = (os.getenv("OWNER_ID") or "").strip()
+    if env_id.isdigit():
+        return int(env_id)
+    saved = (await db_setting_get("owner_chat_id") or "").strip()
+    if saved.lstrip("-").isdigit():
+        return int(saved)
+    rows = await asyncio.to_thread(
+        _db_exec, "SELECT user_id FROM user_prefs ORDER BY rowid DESC LIMIT 1"
+    )
+    return rows[0][0] if rows else None
+
+
+async def apply_new_token(new_token: str) -> tuple[bool, str]:
+    """Tokenni tekshiradi, bazaga saqlaydi va botni qayta ishga tushirmasdan almashtiradi."""
+    global _CURRENT_BOT
+    new_token = (new_token or "").strip()
+    if not TOKEN_FORMAT.match(new_token):
+        return False, "Token formati noto'g'ri. @BotFather bergan tokenni to'liq nusxalang."
+
+    probe = Bot(token=new_token, default=DefaultBotProperties(parse_mode="HTML"))
+    try:
+        me = await probe.get_me()
+    except TelegramUnauthorizedError:
+        await probe.session.close()
+        return False, (
+            "Telegram bu tokenni rad etdi (401). @BotFather → /mybots → bot → "
+            "API Token → Revoke current token qilib, yangi tokenni oling."
+        )
+    except Exception as exc:  # noqa: BLE001 — sababni foydalanuvchiga ko'rsatamiz
+        await probe.session.close()
+        return False, f"Telegramga ulanib bo'lmadi ({type(exc).__name__}). Birozdan keyin qayta urinib ko'ring."
+
+    await db_setting_set("bot_token", new_token)
+    if _WEBHOOK_BASE:
+        path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
+        with contextlib.suppress(Exception):
+            await probe.set_webhook(
+                _WEBHOOK_BASE.rstrip("/") + path,
+                secret_token=WEBHOOK_SECRET or None,
+                drop_pending_updates=False,
+            )
+
+    old = _CURRENT_BOT
+    _CURRENT_BOT = probe
+    _TOKEN_STATE.update(ok=True, error=None)
+    if old is not None and old is not probe:
+        with contextlib.suppress(Exception):
+            await old.session.close()
+
+    log.info("Yangi token qabul qilindi: @%s", me.username)
+    chat_id = await _owner_chat_id()
+    if chat_id:
+        with contextlib.suppress(Exception):
+            await probe.send_message(
+                chat_id,
+                "✅ <b>Yangi token qabul qilindi</b>\n"
+                "Bot yana ishlayapti. Matn yuboring — ovozga aylantirib beraman.",
+            )
+    return True, f"✅ Token qabul qilindi: @{me.username}. Endi Telegramda bot ishlaydi."
+
 
 def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Application:
     """HTTP ilova: Telegram update'lari + health-check (GET /)."""
@@ -1333,13 +1472,31 @@ def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Applicatio
             "db_mtime": int(DB_PATH.stat().st_mtime) if DB_PATH.exists() else None,
         })
 
+    async def token_page(request: web.Request) -> web.Response:
+        if request.query.get("key") != _TOKEN_PAGE_KEY:
+            return web.Response(status=403, text="Ruxsat yo'q")
+        return web.Response(text=_token_page_html(), content_type="text/html")
+
+    async def token_save(request: web.Request) -> web.Response:
+        if request.query.get("key") != _TOKEN_PAGE_KEY:
+            return web.Response(status=403, text="Ruxsat yo'q")
+        data = await request.post()
+        ok, message = await apply_new_token(str(data.get("token") or ""))
+        return web.Response(
+            text=_token_page_html(message, ok),
+            content_type="text/html",
+            status=200 if ok else 400,
+        )
+
     app = web.Application()
-    SimpleRequestHandler(
+    _LiveBotHandler(
         dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None
     ).register(app, path=path)
     setup_application(app, dp, bot=bot)
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
+    app.router.add_get("/token", token_page)
+    app.router.add_post("/token", token_save)
     return app
 
 
@@ -1354,8 +1511,11 @@ async def _wait_for_stop() -> None:
 
 
 async def _run_webhook(bot: Bot, dp: Dispatcher, base_url: str, allowed: list[str]) -> None:
+    global _CURRENT_BOT, _WEBHOOK_BASE
     path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
     full_url = base_url.rstrip("/") + path
+    _CURRENT_BOT = bot
+    _WEBHOOK_BASE = base_url
 
     username = "bot"
     try:
@@ -1375,8 +1535,9 @@ async def _run_webhook(bot: Bot, dp: Dispatcher, base_url: str, allowed: list[st
         log.error(
             "BOT_TOKEN Telegram tomonidan rad etildi (401 Unauthorized).\n"
             "Token @BotFather da qayta yaratilgan yoki bekor qilingan.\n"
-            "Yechim: @BotFather → /mybots → @qiyas_ovoz_bot → API Token → yangi token;\n"
-            "keyin Railway → Variables → BOT_TOKEN ni yangilang (server o'zi qayta ishga tushadi)."
+            "Yangi tokenni shu sahifadan kiriting: %s/token?key=%s",
+            base_url.rstrip("/"),
+            _TOKEN_PAGE_KEY,
         )
 
     runner = web.AppRunner(build_webhook_app(bot, dp, username), access_log=None)
@@ -1392,16 +1553,21 @@ async def _run_webhook(bot: Bot, dp: Dispatcher, base_url: str, allowed: list[st
 
 
 async def main() -> None:
-    token = (os.getenv("BOT_TOKEN") or "").strip()
+    global _TOKEN_PAGE_KEY
+
+    await db_init()
+    await load_all_prefs()
+
+    # Token tartibi: bazadagi (saytdan yangilangan) token > muhit o'zgaruvchisi.
+    env_token = (os.getenv("BOT_TOKEN") or "").strip()
+    saved_token = (await db_setting_get("bot_token") or "").strip()
+    token = saved_token or env_token
+    if saved_token and saved_token != env_token:
+        log.info("Token bazadan olindi (saytdan yangilangan)")
     if not token:
-        log.error(
-            "BOT_TOKEN topilmadi!\n"
-            "1) @BotFather dan token oling.\n"
-            "2) Loyiha papkasida .env fayl yarating.\n"
-            "3) Ichiga shu qatorni yozing: BOT_TOKEN=123456:ABC...\n"
-            "4) Qaytadan ishga tushiring."
-        )
-        raise SystemExit(1)
+        # Token bo'lmasa ham server ishga tushadi: /token sahifasidan kiritiladi.
+        token = "1:" + "A" * 35
+        log.error("BOT_TOKEN yo'q — /token sahifasidan token kiritilishini kutmoqda.")
 
     base_url = resolve_webhook_url()
     if not base_url:
@@ -1414,6 +1580,12 @@ async def main() -> None:
         )
         raise SystemExit(1)
 
+    _TOKEN_PAGE_KEY = (await db_setting_get("token_page_key") or "").strip()
+    if not _TOKEN_PAGE_KEY:
+        _TOKEN_PAGE_KEY = secrets.token_urlsafe(12)
+    await db_setting_set("token_page_key", _TOKEN_PAGE_KEY)
+    log.info("Token sahifasi: %s/token?key=%s", base_url.rstrip("/"), _TOKEN_PAGE_KEY)
+
     # eski vaqtinchalik fayllarni tozalash
     for old in TMP_DIR.glob("tts_*"):
         try:
@@ -1422,8 +1594,6 @@ async def main() -> None:
         except OSError:
             pass
 
-    await db_init()
-    await load_all_prefs()
     log.info("Baza: %s | saqlangan sozlamalar: %d", DB_PATH, len(user_lang))
 
     bot = Bot(token=token, default=DefaultBotProperties(parse_mode="HTML"))
