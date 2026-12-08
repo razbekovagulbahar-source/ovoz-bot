@@ -1128,12 +1128,14 @@ async def cmd_token(message: Message) -> None:
     )
 
 
-@router.message(Command("help", "yordam") | (F.text == BTN_HELP))
+@router.message(Command("help", "yordam"))
+@router.message(F.text == BTN_HELP)
 async def cmd_help(message: Message) -> None:
     await message.answer(TEXT_HELP, reply_markup=MAIN_KEYBOARD)
 
 
-@router.message(Command("ovoz") | (F.text == BTN_VOICE))
+@router.message(Command("ovoz"))
+@router.message(F.text == BTN_VOICE)
 async def cmd_voice(message: Message) -> None:
     uid = message.from_user.id
     voice_key, _rate, _pitch, _lang = get_prefs(uid)
@@ -1143,7 +1145,8 @@ async def cmd_voice(message: Message) -> None:
     )
 
 
-@router.message(Command("tezlik") | (F.text == BTN_RATE))
+@router.message(Command("tezlik"))
+@router.message(F.text == BTN_RATE)
 async def cmd_rate(message: Message) -> None:
     uid = message.from_user.id
     _voice, rate, _pitch, _lang = get_prefs(uid)
@@ -1154,7 +1157,8 @@ async def cmd_rate(message: Message) -> None:
     )
 
 
-@router.message(Command("ton") | (F.text == BTN_PITCH))
+@router.message(Command("ton"))
+@router.message(F.text == BTN_PITCH)
 async def cmd_pitch(message: Message) -> None:
     uid = message.from_user.id
     _voice, _rate, pitch, _lang = get_prefs(uid)
@@ -1213,7 +1217,8 @@ async def on_pitch_pick(callback: CallbackQuery) -> None:
     )
 
 
-@router.message(Command("til", "lang") | (F.text == BTN_LANG))
+@router.message(Command("til", "lang"))
+@router.message(F.text == BTN_LANG)
 async def cmd_lang(message: Message) -> None:
     uid = message.from_user.id
     _voice, _rate, _pitch, lang = get_prefs(uid)
