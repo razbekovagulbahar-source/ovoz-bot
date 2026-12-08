@@ -37,7 +37,9 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
 )
 from dotenv import load_dotenv
 
@@ -329,6 +331,7 @@ TEXT_HELP = (
     "8. Tilni qo'lda tanlash: /til\n"
     "9. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n"
     "10. Tokenni yangilash: /token\n\n"
+    "Pastdagi tugmalar orqali ham barcha sozlamalarni o'zgartirish mumkin.\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
     "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
@@ -344,6 +347,23 @@ def token_keyboard(url: str) -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="🔑 Tokenni yangilash", url=url)]
         ]
     )
+
+
+# Matn yozmasdan bosib ishlatish uchun doimiy tugmalar.
+BTN_VOICE = "🎙 Ovoz"
+BTN_RATE = "⚡ Tezlik"
+BTN_PITCH = "🎚 Ton"
+BTN_LANG = "🌐 Til"
+BTN_HELP = "ℹ️ Yordam"
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    keyboard=[
+        [KeyboardButton(text=BTN_VOICE), KeyboardButton(text=BTN_RATE)],
+        [KeyboardButton(text=BTN_PITCH), KeyboardButton(text=BTN_LANG)],
+        [KeyboardButton(text=BTN_HELP)],
+    ],
+    resize_keyboard=True,
+    input_field_placeholder="Matn yozing yoki tugmani bosing…",
+)
 
 
 def voice_keyboard() -> InlineKeyboardMarkup:
@@ -1079,12 +1099,11 @@ async def remember_owner(message: Message) -> None:
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await remember_owner(message)
+    await message.answer(TEXT_START, reply_markup=MAIN_KEYBOARD)
     url = _token_page_url()
     owner = await _owner_chat_id()
     if url and owner is not None and message.chat.id == owner:
-        await message.answer(TEXT_START, reply_markup=token_keyboard(url))
-        return
-    await message.answer(TEXT_START)
+        await message.answer("🔑 Tokenni yangilash", reply_markup=token_keyboard(url))
 
 
 @router.message(Command("token"))
@@ -1109,12 +1128,12 @@ async def cmd_token(message: Message) -> None:
     )
 
 
-@router.message(Command("help", "yordam"))
+@router.message(Command("help", "yordam") | (F.text == BTN_HELP))
 async def cmd_help(message: Message) -> None:
-    await message.answer(TEXT_HELP)
+    await message.answer(TEXT_HELP, reply_markup=MAIN_KEYBOARD)
 
 
-@router.message(Command("ovoz"))
+@router.message(Command("ovoz") | (F.text == BTN_VOICE))
 async def cmd_voice(message: Message) -> None:
     uid = message.from_user.id
     voice_key, _rate, _pitch, _lang = get_prefs(uid)
@@ -1124,7 +1143,7 @@ async def cmd_voice(message: Message) -> None:
     )
 
 
-@router.message(Command("tezlik"))
+@router.message(Command("tezlik") | (F.text == BTN_RATE))
 async def cmd_rate(message: Message) -> None:
     uid = message.from_user.id
     _voice, rate, _pitch, _lang = get_prefs(uid)
@@ -1135,7 +1154,7 @@ async def cmd_rate(message: Message) -> None:
     )
 
 
-@router.message(Command("ton"))
+@router.message(Command("ton") | (F.text == BTN_PITCH))
 async def cmd_pitch(message: Message) -> None:
     uid = message.from_user.id
     _voice, _rate, pitch, _lang = get_prefs(uid)
@@ -1194,7 +1213,7 @@ async def on_pitch_pick(callback: CallbackQuery) -> None:
     )
 
 
-@router.message(Command("til", "lang"))
+@router.message(Command("til", "lang") | (F.text == BTN_LANG))
 async def cmd_lang(message: Message) -> None:
     uid = message.from_user.id
     _voice, _rate, _pitch, lang = get_prefs(uid)
