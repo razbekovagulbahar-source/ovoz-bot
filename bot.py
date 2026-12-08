@@ -380,6 +380,15 @@ def token_keyboard(url: str) -> InlineKeyboardMarkup:
     )
 
 
+def eleven_keyboard(url: str) -> InlineKeyboardMarkup:
+    """ElevenLabs API kalitini kiritish sahifasiga olib boradigan tugma."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="➕ ELEVENLABS_API_KEY qo'shish", url=url)]
+        ]
+    )
+
+
 # Matn yozmasdan bosib ishlatish uchun doimiy tugmalar.
 BTN_VOICE = "🎙 Ovoz"
 BTN_RATE = "⚡ Tezlik"
@@ -1290,16 +1299,19 @@ async def cmd_eleven(message: Message) -> None:
     """ElevenLabs rejimini yoqadi (faqat API kalit mavjud bo'lsa)."""
     uid = message.from_user.id
     if not ELEVEN_KEY:
-        await message.answer(
+        url = _eleven_page_url()
+        text = (
             "✨ <b>ElevenLabs rejimi</b>\n\n"
             "Bu rejim eng tabiiy o'qishni beradi, lekin <b>pullik</b> — API kalit kerak.\n\n"
-            "Qanday yoqiladi:\n"
-            "1) elevenlabs.io da akkaunt va API kalit oling.\n"
-            "2) Railway → Variables → <code>ELEVENLABS_API_KEY</code> qo'shing.\n"
-            "3) Keyin shu tugmani yana bosing.\n\n"
-            "Hozircha <b>oddiy (bepul)</b> rejim ishlayapti.",
-            reply_markup=MAIN_KEYBOARD,
+            "Pastdagi «➕ ELEVENLABS_API_KEY qo'shish» tugmasini bosing, kalitni kiriting — "
+            "keyin bu rejim darhol ishlaydi.\n\n"
+            "Kalitni elevenlabs.io → Profile → API Keys dan olasiz.\n\n"
+            "Hozircha <b>oddiy (bepul)</b> rejim ishlayapti."
         )
+        if url:
+            await message.answer(text, reply_markup=eleven_keyboard(url))
+        else:
+            await message.answer(text)
         return
     user_engine[uid] = "elevenlabs"
     await db_save_engine(uid, "elevenlabs")
@@ -1587,6 +1599,73 @@ code{{background:#0f172a;padding:2px 5px;border-radius:5px;font-size:12px}}</sty
 </div></body></html>"""
 
 
+def _eleven_page_url() -> str:
+    """ElevenLabs kaliti sahifasining to'liq havolasi (kalit bilan)."""
+    if not _WEBHOOK_BASE or not _TOKEN_PAGE_KEY:
+        return ""
+    return f"{_WEBHOOK_BASE.rstrip('/')}/eleven?key={_TOKEN_PAGE_KEY}"
+
+
+def _eleven_page_html(message: str = "", ok: bool = False) -> str:
+    color = "#1e8e3e" if ok else "#b3261e"
+    note = f'<p style="color:{color};font-weight:600">{message}</p>' if message else ""
+    return f"""<!doctype html><html lang="uz"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Ovoz Bot — ElevenLabs kaliti</title>
+<style>body{{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#0f172a;color:#e6edf7;margin:0;padding:24px;display:flex;justify-content:center}}
+.card{{background:#16223a;border:1px solid #26324c;border-radius:14px;padding:22px;max-width:520px;width:100%}}
+h1{{font-size:19px;margin:0 0 6px}}p{{font-size:14px;line-height:1.5;color:#b9c6da}}
+input{{width:100%;box-sizing:border-box;padding:12px;border-radius:10px;border:1px solid #33415e;background:#0f172a;color:#e6edf7;font-family:ui-monospace,Consolas,monospace;font-size:14px}}
+button{{margin-top:12px;width:100%;padding:12px;border:0;border-radius:10px;background:#2f6fed;color:#fff;font-size:15px;font-weight:600}}
+code{{background:#0f172a;padding:2px 5px;border-radius:5px;font-size:12px}}</style></head><body><div class="card">
+<h1>✨ ElevenLabs API kaliti</h1>
+{note}
+<p>elevenlabs.io → <b>Profile</b> → <b>API Keys</b> → yangi kalit yarating va shu yerga qo'ying.
+Kalit <code>sk_...</code> bilan boshlanadi.</p>
+<form method="post">
+<input name="eleven_key" placeholder="sk_..." autocomplete="off" spellcheck="false" required>
+<button type="submit">Saqlash</button>
+</form>
+<p>Kalit botning bazasida saqlanadi va keyingi deploylarda ham qoladi.
+Bu pullik xizmat: har bir o'qish ElevenLabs hisobingizdan pul yechadi.</p>
+</div></body></html>"""
+
+
+async def apply_eleven_key(new_key: str) -> tuple[bool, str]:
+    """ElevenLabs kalitini tekshiradi, bazaga va xotiraga saqlaydi."""
+    global ELEVEN_KEY
+    new_key = (new_key or "").strip()
+    if len(new_key) < 20 or not new_key.startswith("sk_"):
+        return False, "Kalit noto'g'ri ko'rinadi. elevenlabs.io dagi API key ni to'liq nusxalang (sk_... bilan boshlanadi)."
+    timeout = aiohttp.ClientTimeout(total=30)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(
+                "https://api.elevenlabs.io/v1/user",
+                headers={"xi-api-key": new_key},
+            ) as resp:
+                status = resp.status
+    except Exception as exc:  # noqa: BLE001 — tarmoq xatosi
+        return False, f"ElevenLabs bilan bog'lanib bo'lmadi ({type(exc).__name__}). Keyinroq urinib ko'ring."
+    if status == 401:
+        return False, "ElevenLabs bu kalitni rad etdi. Yangi kalit yarating: elevenlabs.io → Profile → API Keys."
+    if status != 200:
+        return False, f"ElevenLabs javobi: HTTP {status}. Keyinroq urinib ko'ring."
+
+    await db_setting_set("elevenlabs_key", new_key)
+    ELEVEN_KEY = new_key
+    log.info("ElevenLabs kaliti qabul qilindi va saqlandi")
+    chat_id = await _owner_chat_id()
+    if chat_id and _CURRENT_BOT is not None:
+        with contextlib.suppress(Exception):
+            await _CURRENT_BOT.send_message(
+                chat_id,
+                "✅ <b>ElevenLabs kaliti qo'shildi</b>\n"
+                "Endi «✨ ElevenLabs» tugmasini bosing — shu rejimda o'qiyman.",
+            )
+    return True, "✅ Kalit qabul qilindi va saqlandi. Endi botda «✨ ElevenLabs» tugmasini bosing."
+
+
 async def _owner_chat_id() -> int | None:
     """Token tasdiq xabarini yuborish uchun egasining chat id'si."""
     if OWNER_CHAT_ID is not None:
@@ -1684,6 +1763,22 @@ def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Applicatio
             status=200 if ok else 400,
         )
 
+    async def eleven_page(request: web.Request) -> web.Response:
+        if request.query.get("key") != _TOKEN_PAGE_KEY:
+            return web.Response(status=403, text="Ruxsat yo'q")
+        return web.Response(text=_eleven_page_html(), content_type="text/html")
+
+    async def eleven_save(request: web.Request) -> web.Response:
+        if request.query.get("key") != _TOKEN_PAGE_KEY:
+            return web.Response(status=403, text="Ruxsat yo'q")
+        data = await request.post()
+        ok, message = await apply_eleven_key(str(data.get("eleven_key") or ""))
+        return web.Response(
+            text=_eleven_page_html(message, ok),
+            content_type="text/html",
+            status=200 if ok else 400,
+        )
+
     app = web.Application()
     _LiveBotHandler(
         dispatcher=dp, bot=bot, secret_token=WEBHOOK_SECRET or None
@@ -1693,6 +1788,8 @@ def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Applicatio
     app.router.add_get("/health", health)
     app.router.add_get("/token", token_page)
     app.router.add_post("/token", token_save)
+    app.router.add_get("/eleven", eleven_page)
+    app.router.add_post("/eleven", eleven_save)
     return app
 
 
@@ -1749,7 +1846,7 @@ async def _run_webhook(bot: Bot, dp: Dispatcher, base_url: str, allowed: list[st
 
 
 async def main() -> None:
-    global _TOKEN_PAGE_KEY
+    global _TOKEN_PAGE_KEY, ELEVEN_KEY
 
     await db_init()
     await load_all_prefs()
@@ -1760,6 +1857,11 @@ async def main() -> None:
     token = saved_token or env_token
     if saved_token and saved_token != env_token:
         log.info("Token bazadan olindi (saytdan yangilangan)")
+
+    saved_eleven = (await db_setting_get("elevenlabs_key") or "").strip()
+    if saved_eleven:
+        ELEVEN_KEY = saved_eleven
+        log.info("ElevenLabs kaliti bazadan olindi")
     if not token:
         # Token bo'lmasa ham server ishga tushadi: /token sahifasidan kiritiladi.
         token = "1:" + "A" * 35
