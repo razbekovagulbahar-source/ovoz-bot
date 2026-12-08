@@ -254,7 +254,7 @@ async def db_init() -> None:
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
     )
     # eski bazalarga lang/engine ustunlarini qo'shish (migratsiya)
-    for column in ("lang TEXT", "engine TEXT"):
+    for column in ("lang TEXT", "engine TEXT", "emotion INTEGER"):
         try:
             await asyncio.to_thread(
                 _db_exec, f"ALTER TABLE user_prefs ADD COLUMN {column}"
@@ -265,14 +265,15 @@ async def db_init() -> None:
 
 async def load_all_prefs() -> None:
     rows = await asyncio.to_thread(
-        _db_exec, "SELECT user_id, voice, rate, pitch, lang, engine FROM user_prefs"
+        _db_exec, "SELECT user_id, voice, rate, pitch, lang, engine, emotion FROM user_prefs"
     )
-    for uid, v, r, pi, lang, eng in (rows or []):
+    for uid, v, r, pi, lang, eng, emo in (rows or []):
         user_voice[uid] = v or DEFAULT_VOICE
         user_rate[uid] = r or DEFAULT_RATE
         user_pitch[uid] = pi or DEFAULT_PITCH
         user_lang[uid] = lang or DEFAULT_LANG
         user_engine[uid] = eng or DEFAULT_ENGINE
+        user_emotion[uid] = (emo is None) or bool(emo)
 
 
 async def db_save_engine(user_id: int, engine: str) -> None:
@@ -281,6 +282,15 @@ async def db_save_engine(user_id: int, engine: str) -> None:
         "INSERT INTO user_prefs (user_id, engine) VALUES (?,?) "
         "ON CONFLICT(user_id) DO UPDATE SET engine = excluded.engine",
         (user_id, engine),
+    )
+
+
+async def db_save_emotion(user_id: int, enabled: bool) -> None:
+    await asyncio.to_thread(
+        _db_exec,
+        "INSERT INTO user_prefs (user_id, emotion) VALUES (?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET emotion = excluded.emotion",
+        (user_id, 1 if enabled else 0),
     )
 
 
@@ -324,6 +334,8 @@ user_rate: dict[int, str] = {}
 user_pitch: dict[int, str] = {}
 user_lang: dict[int, str] = {}
 user_engine: dict[int, str] = {}
+user_emotion: dict[int, bool] = {}
+DEFAULT_EMOTION = True
 last_request: dict[int, float] = {}
 slot = asyncio.Semaphore(MAX_PARALLEL)
 active_jobs: dict[int, asyncio.Task] = {}   # foydalanuvchi bo'yicha davom etayotgan ish
@@ -397,12 +409,13 @@ BTN_LANG = "🌐 Til"
 BTN_HELP = "ℹ️ Yordam"
 BTN_ELEVEN = "✨ ElevenLabs"
 BTN_NORMAL = "🎙 Oddiy rejim"
+BTN_EMOTION = "🎭 Emotsiya"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=BTN_VOICE), KeyboardButton(text=BTN_RATE)],
         [KeyboardButton(text=BTN_PITCH), KeyboardButton(text=BTN_LANG)],
         [KeyboardButton(text=BTN_ELEVEN), KeyboardButton(text=BTN_NORMAL)],
-        [KeyboardButton(text=BTN_HELP)],
+        [KeyboardButton(text=BTN_EMOTION), KeyboardButton(text=BTN_HELP)],
     ],
     resize_keyboard=True,
     input_field_placeholder="Matn yozing yoki tugmani bosing…",
@@ -595,6 +608,10 @@ def lang_keyboard() -> InlineKeyboardMarkup:
 
 def get_engine(user_id: int) -> str:
     return user_engine.get(user_id, DEFAULT_ENGINE)
+
+
+def get_emotion(user_id: int) -> bool:
+    return user_emotion.get(user_id, DEFAULT_EMOTION)
 
 
 def get_prefs(user_id: int) -> tuple[str, str, str, str]:
@@ -1390,6 +1407,28 @@ async def cmd_normal(message: Message) -> None:
     )
 
 
+@router.message(Command("emotsiya", "emotion"))
+@router.message(F.text == BTN_EMOTION)
+async def cmd_emotion(message: Message) -> None:
+    """Emotsiyani yoqadi/o'chiradi (barcha tillarda)."""
+    uid = message.from_user.id
+    new_state = not get_emotion(uid)
+    user_emotion[uid] = new_state
+    await db_save_emotion(uid, new_state)
+    if new_state:
+        await message.answer(
+            "🎭 <b>Emotsiya yoqildi</b> — gaplar ohang va pauzalar bilan, "
+            "inson gapirganday o'qiladi.\nMatn yuboring.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+    else:
+        await message.answer(
+            "🔇 <b>Emotsiya o'chirildi</b> — tekis, bir xil ohangda o'qiladi.\n"
+            "Qayta yoqish: «🎭 Emotsiya» tugmasi.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+
+
 # ------------------------------------------------------------------ asosiy ish
 
 async def synthesize_eleven(text: str, voice_key: str) -> Path:
@@ -1461,10 +1500,15 @@ async def _render_chunks(
                         log.warning("ElevenLabs ishlamadi, oddiy rejimga qaytildi: %s", exc)
                         used_engine = "edge"
                 if used_engine == "edge":
-                    mp3, used_voice = await synthesize_emotional(
-                        chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang,
-                        kind=kind,
-                    )
+                    if get_emotion(user_id):
+                        mp3, used_voice = await synthesize_emotional(
+                            chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang,
+                            kind=kind,
+                        )
+                    else:
+                        mp3, used_voice = await synthesize(
+                            chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
+                        )
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
