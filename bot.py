@@ -24,6 +24,7 @@ import sqlite3
 import time
 from pathlib import Path
 
+import aiohttp
 import edge_tts
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
@@ -107,6 +108,19 @@ ENGLISH_VOICES: dict[str, tuple[str, ...]] = {
         "en-US-AriaNeural",
     ),
 }
+
+# ElevenLabs (pullik, ixtiyoriy): API kalit bo'lsa shu rejim ham ishlaydi.
+ELEVEN_KEY = (os.getenv("ELEVENLABS_API_KEY") or "").strip()
+ELEVEN_MODEL = "eleven_multilingual_v2"
+ELEVEN_VOICES: dict[str, str] = {
+    "sardor": "pNInz6obpgDQGcFmaJgB",   # Adam — erkak
+    "madina": "21m00Tcm4TlvDq8ikWAM",   # Rachel — ayol
+}
+ENGINES: dict[str, str] = {
+    "edge": "🎙 Oddiy (bepul)",
+    "elevenlabs": "✨ ElevenLabs (pullik)",
+}
+DEFAULT_ENGINE = "edge"
 
 DEFAULT_VOICE = "sardor"
 DEFAULT_RATE = "+0%"
@@ -239,22 +253,35 @@ async def db_init() -> None:
         _db_exec,
         "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)",
     )
-    # eski bazalarga lang ustunini qo'shish (migratsiya)
-    try:
-        await asyncio.to_thread(_db_exec, "ALTER TABLE user_prefs ADD COLUMN lang TEXT")
-    except sqlite3.OperationalError:
-        pass  # ustun allaqachon mavjud
+    # eski bazalarga lang/engine ustunlarini qo'shish (migratsiya)
+    for column in ("lang TEXT", "engine TEXT"):
+        try:
+            await asyncio.to_thread(
+                _db_exec, f"ALTER TABLE user_prefs ADD COLUMN {column}"
+            )
+        except sqlite3.OperationalError:
+            pass  # ustun allaqachon mavjud
 
 
 async def load_all_prefs() -> None:
     rows = await asyncio.to_thread(
-        _db_exec, "SELECT user_id, voice, rate, pitch, lang FROM user_prefs"
+        _db_exec, "SELECT user_id, voice, rate, pitch, lang, engine FROM user_prefs"
     )
-    for uid, v, r, pi, lang in (rows or []):
+    for uid, v, r, pi, lang, eng in (rows or []):
         user_voice[uid] = v or DEFAULT_VOICE
         user_rate[uid] = r or DEFAULT_RATE
         user_pitch[uid] = pi or DEFAULT_PITCH
         user_lang[uid] = lang or DEFAULT_LANG
+        user_engine[uid] = eng or DEFAULT_ENGINE
+
+
+async def db_save_engine(user_id: int, engine: str) -> None:
+    await asyncio.to_thread(
+        _db_exec,
+        "INSERT INTO user_prefs (user_id, engine) VALUES (?,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET engine = excluded.engine",
+        (user_id, engine),
+    )
 
 
 async def db_save(
@@ -296,6 +323,7 @@ user_voice: dict[int, str] = {}
 user_rate: dict[int, str] = {}
 user_pitch: dict[int, str] = {}
 user_lang: dict[int, str] = {}
+user_engine: dict[int, str] = {}
 last_request: dict[int, float] = {}
 slot = asyncio.Semaphore(MAX_PARALLEL)
 active_jobs: dict[int, asyncio.Task] = {}   # foydalanuvchi bo'yicha davom etayotgan ish
@@ -313,6 +341,8 @@ TEXT_START = (
     "/tezlik — ovoz tezligini sozlash\n"
     "/ton — ovoz tonini sozlash\n"
     "/til — tilni tanlash (avtomatik / o'zbek / rus / ingliz)\n"
+    "/elevenlabs — ElevenLabs rejimi (pullik, API kalit kerak)\n"
+    "/oddiy — bepul rejimga qaytish\n"
     "/yordam — yordam\n\n"
     "Fayl yuborish: .txt, .docx, .pdf fayllarni ham qabul qilaman.\n\n"
     "O'zbek, rus va ingliz tilidagi matnni ham o'qiy olaman (ovoz avtomatik moslashadi).\n\n"
@@ -330,7 +360,8 @@ TEXT_HELP = (
     "7. Fayl yuborish: .txt, .docx, .pdf\n"
     "8. Tilni qo'lda tanlash: /til\n"
     "9. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n"
-    "10. Tokenni yangilash: /token\n\n"
+    "10. Tokenni yangilash: /token\n"
+    "11. ElevenLabs rejimi: /elevenlabs (API kalit kerak), bepul rejim: /oddiy\n\n"
     "Pastdagi tugmalar orqali ham barcha sozlamalarni o'zgartirish mumkin.\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
@@ -355,10 +386,13 @@ BTN_RATE = "⚡ Tezlik"
 BTN_PITCH = "🎚 Ton"
 BTN_LANG = "🌐 Til"
 BTN_HELP = "ℹ️ Yordam"
+BTN_ELEVEN = "✨ ElevenLabs"
+BTN_NORMAL = "🎙 Oddiy rejim"
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=BTN_VOICE), KeyboardButton(text=BTN_RATE)],
         [KeyboardButton(text=BTN_PITCH), KeyboardButton(text=BTN_LANG)],
+        [KeyboardButton(text=BTN_ELEVEN), KeyboardButton(text=BTN_NORMAL)],
         [KeyboardButton(text=BTN_HELP)],
     ],
     resize_keyboard=True,
@@ -548,6 +582,10 @@ def pitch_keyboard() -> InlineKeyboardMarkup:
 def lang_keyboard() -> InlineKeyboardMarkup:
     rows = [[InlineKeyboardButton(text=label, callback_data=f"lang:{key}")] for key, label in LANGUAGES.items()]
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def get_engine(user_id: int) -> str:
+    return user_engine.get(user_id, DEFAULT_ENGINE)
 
 
 def get_prefs(user_id: int) -> tuple[str, str, str, str]:
@@ -1246,7 +1284,86 @@ async def on_lang_pick(callback: CallbackQuery) -> None:
     )
 
 
+@router.message(Command("elevenlabs", "eleven"))
+@router.message(F.text == BTN_ELEVEN)
+async def cmd_eleven(message: Message) -> None:
+    """ElevenLabs rejimini yoqadi (faqat API kalit mavjud bo'lsa)."""
+    uid = message.from_user.id
+    if not ELEVEN_KEY:
+        await message.answer(
+            "✨ <b>ElevenLabs rejimi</b>\n\n"
+            "Bu rejim eng tabiiy o'qishni beradi, lekin <b>pullik</b> — API kalit kerak.\n\n"
+            "Qanday yoqiladi:\n"
+            "1) elevenlabs.io da akkaunt va API kalit oling.\n"
+            "2) Railway → Variables → <code>ELEVENLABS_API_KEY</code> qo'shing.\n"
+            "3) Keyin shu tugmani yana bosing.\n\n"
+            "Hozircha <b>oddiy (bepul)</b> rejim ishlayapti.",
+            reply_markup=MAIN_KEYBOARD,
+        )
+        return
+    user_engine[uid] = "elevenlabs"
+    await db_save_engine(uid, "elevenlabs")
+    log.info("Engine: elevenlabs user=%s", uid)
+    await message.answer(
+        "✨ <b>ElevenLabs rejimi yoqildi</b>\n\n"
+        f"Ovoz: <b>{VOICES[get_prefs(uid)[0]][2]}</b>\n"
+        "Endi matn yuboring. Bu rejimda tezlik/ton qo'llanmaydi.\n\n"
+        "Bepul rejimga qaytish: /oddiy yoki «🎙 Oddiy rejim» tugmasi.",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+@router.message(Command("oddiy", "edge", "bepul"))
+@router.message(F.text == BTN_NORMAL)
+async def cmd_normal(message: Message) -> None:
+    """Oddiy (bepul, Edge TTS) rejimga qaytaradi."""
+    uid = message.from_user.id
+    user_engine[uid] = "edge"
+    await db_save_engine(uid, "edge")
+    log.info("Engine: edge user=%s", uid)
+    await message.answer(
+        "🎙 <b>Oddiy rejim yoqildi</b> — bepul va cheklovsiz.\n\n"
+        "Ovoz, tezlik va ton sozlamalari avvalgidek ishlaydi. Matn yuboring.",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
 # ------------------------------------------------------------------ asosiy ish
+
+async def synthesize_eleven(text: str, voice_key: str) -> Path:
+    """ElevenLabs API orqali mp3 yaratadi (ELEVENLABS_API_KEY bo'lsa)."""
+    voice_id = ELEVEN_VOICES.get(voice_key, ELEVEN_VOICES[DEFAULT_VOICE])
+    path = TMP_DIR / f"tts_eleven_{time.time_ns()}.mp3"
+    payload = {
+        "text": text,
+        "model_id": ELEVEN_MODEL,
+        "voice_settings": {
+            "stability": 0.45,
+            "similarity_boost": 0.75,
+            "style": 0.35,
+            "use_speaker_boost": True,
+        },
+    }
+    timeout = aiohttp.ClientTimeout(total=90)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(
+            f"https://api.elevenlabs.io/v1/text-to-speech/{voice_id}",
+            headers={
+                "xi-api-key": ELEVEN_KEY,
+                "accept": "audio/mpeg",
+                "content-type": "application/json",
+            },
+            json=payload,
+        ) as resp:
+            if resp.status != 200:
+                body = (await resp.text())[:200]
+                raise RuntimeError(f"ElevenLabs {resp.status}: {body}")
+            data = await resp.read()
+    if not data:
+        raise RuntimeError("ElevenLabs bo'sh audio qaytardi")
+    path.write_bytes(data)
+    return path
+
 
 async def _render_chunks(
     bot: Bot,
@@ -1269,17 +1386,27 @@ async def _render_chunks(
         kind = lang_kind(chunk, lang)
         chunk_rate, chunk_pitch = prosody_for(kind, rate, pitch)
         chunk_ssml_lang = LANG_TO_SSML.get(kind, "en-US")
+        engine = get_engine(user_id)
+        used_engine = engine
         try:
             async with slot:
                 await bot.send_chat_action(chat_id, ChatAction.RECORD_VOICE)
-                if kind == "ru":
-                    mp3, used_voice = await synthesize_emotional(
-                        chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
-                    )
-                else:
-                    mp3, used_voice = await synthesize(
-                        chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
-                    )
+                if engine == "elevenlabs" and ELEVEN_KEY:
+                    try:
+                        mp3 = await synthesize_eleven(chunk, voice_key)
+                        used_voice = ELEVEN_MODEL
+                    except Exception as exc:  # noqa: BLE001 — kalit/limit muammosi
+                        log.warning("ElevenLabs ishlamadi, oddiy rejimga qaytildi: %s", exc)
+                        used_engine = "edge"
+                if used_engine == "edge":
+                    if kind == "ru":
+                        mp3, used_voice = await synthesize_emotional(
+                            chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
+                        )
+                    else:
+                        mp3, used_voice = await synthesize(
+                            chunk, voice_codes, chunk_rate, chunk_pitch, chunk_ssml_lang
+                        )
                 ogg = await to_voice_note(mp3)
 
             caption = prefix if prefix else None
@@ -1294,8 +1421,9 @@ async def _render_chunks(
                     caption=caption,
                 )
             log.info(
-                "OK user=%s chunk=%d/%d chars=%d voice=%s rate=%s pitch=%s",
+                "OK user=%s chunk=%d/%d chars=%d voice=%s rate=%s pitch=%s engine=%s",
                 user_id, i, total, len(chunk), used_voice, chunk_rate, chunk_pitch,
+                used_engine,
             )
 
         except asyncio.TimeoutError:
