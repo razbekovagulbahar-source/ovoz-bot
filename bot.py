@@ -327,13 +327,23 @@ TEXT_HELP = (
     "6. Tonni sozlash: /ton\n"
     "7. Fayl yuborish: .txt, .docx, .pdf\n"
     "8. Tilni qo'lda tanlash: /til\n"
-    "9. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n\n"
+    "9. Ruscha va inglizcha matn yuborsangiz ham o'qiyman (ovoz avtomatik almashadi).\n"
+    "10. Tokenni yangilash: /token\n\n"
     "<b>Nima qila olmayman?</b>\n"
     "• Rasm, video va stikerlarni ovozga aylantirmayman.\n"
     "• Boshqa formatdagi fayllarni qabul qilmayman.\n\n"
     "Ovoz Microsoft Edge TTS xizmatida yaratiladi, shuning uchun internet uzilsa "
     "xato berishi mumkin — bir oz kutib qayta yuboring."
 )
+
+
+def token_keyboard(url: str) -> InlineKeyboardMarkup:
+    """Token yangilash sahifasiga olib boradigan tugma."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔑 Tokenni yangilash", url=url)]
+        ]
+    )
 
 
 def voice_keyboard() -> InlineKeyboardMarkup:
@@ -1069,7 +1079,34 @@ async def remember_owner(message: Message) -> None:
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await remember_owner(message)
+    url = _token_page_url()
+    owner = await _owner_chat_id()
+    if url and owner is not None and message.chat.id == owner:
+        await message.answer(TEXT_START, reply_markup=token_keyboard(url))
+        return
     await message.answer(TEXT_START)
+
+
+@router.message(Command("token"))
+async def cmd_token(message: Message) -> None:
+    """Token bekor qilinsa, yangi tokenni kiritish sahifasini beradi."""
+    url = _token_page_url()
+    if not url:
+        await message.answer("Token sahifasi hozircha tayyor emas.")
+        return
+    owner = await _owner_chat_id()
+    is_owner = message.chat.type == "private" and (
+        owner is None or message.chat.id == owner
+    )
+    if not is_owner:
+        await message.answer("Token sahifasi faqat bot egasiga ko'rinadi.")
+        return
+    await message.answer(
+        "🔑 <b>Tokenni yangilash</b>\n\n"
+        "Token bekor qilingan yoki almashtirmoqchi bo'lsangiz, shu sahifadan "
+        "yangi tokenni kiriting — bot darhol ishlaydi.",
+        reply_markup=token_keyboard(url),
+    )
 
 
 @router.message(Command("help", "yordam"))
@@ -1365,6 +1402,13 @@ class _LiveBotHandler(SimpleRequestHandler):
 
     async def resolve_bot(self, request: web.Request) -> Bot:
         return _CURRENT_BOT or self.bot
+
+
+def _token_page_url() -> str:
+    """Token yangilash sahifasining to'liq havolasi (kalit bilan)."""
+    if not _WEBHOOK_BASE or not _TOKEN_PAGE_KEY:
+        return ""
+    return f"{_WEBHOOK_BASE.rstrip('/')}/token?key={_TOKEN_PAGE_KEY}"
 
 
 def _token_page_html(message: str = "", ok: bool = False) -> str:
