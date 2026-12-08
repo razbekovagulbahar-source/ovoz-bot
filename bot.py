@@ -29,6 +29,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.webhook.aiohttp_server import SimpleRequestHandler, setup_application
 from aiohttp import web
 from aiogram.enums import ChatAction
+from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -1312,6 +1313,10 @@ async def on_other(message: Message) -> None:
 
 # ------------------------------------------------------------------ ishga tushish
 
+# Token holati: /health da ko'rinadi, shunda token bekor qilingani darhol bilinadi.
+_TOKEN_STATE: dict[str, object] = {"ok": False, "error": "hali tekshirilmagan"}
+
+
 def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Application:
     """HTTP ilova: Telegram update'lari + health-check (GET /)."""
     path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
@@ -1321,6 +1326,8 @@ def build_webhook_app(bot: Bot, dp: Dispatcher, username: str) -> web.Applicatio
             "ok": True,
             "bot": f"@{username}",
             "mode": "webhook",
+            "telegram_ok": bool(_TOKEN_STATE["ok"]),
+            "telegram": _TOKEN_STATE["error"] or "ok",
             "db": str(DB_PATH),
             "prefs": len(user_lang),
             "db_mtime": int(DB_PATH.stat().st_mtime) if DB_PATH.exists() else None,
@@ -1350,19 +1357,32 @@ async def _run_webhook(bot: Bot, dp: Dispatcher, base_url: str, allowed: list[st
     path = WEBHOOK_PATH if WEBHOOK_PATH.startswith("/") else "/" + WEBHOOK_PATH
     full_url = base_url.rstrip("/") + path
 
-    me = await bot.get_me()
-    await bot.set_webhook(
-        full_url,
-        secret_token=WEBHOOK_SECRET or None,
-        allowed_updates=allowed,
-        drop_pending_updates=False,
-    )
-    log.info("Webhook o'rnatildi: %s", full_url)
+    username = "bot"
+    try:
+        me = await bot.get_me()
+        username = me.username or "bot"
+        await bot.set_webhook(
+            full_url,
+            secret_token=WEBHOOK_SECRET or None,
+            allowed_updates=allowed,
+            drop_pending_updates=False,
+        )
+        _TOKEN_STATE.update(ok=True, error=None)
+        log.info("Webhook o'rnatildi: %s", full_url)
+    except TelegramUnauthorizedError:
+        # Bot o'chmaydi: server ishlab turadi va /health da sabab ko'rinadi.
+        _TOKEN_STATE.update(ok=False, error="401 Unauthorized — BOT_TOKEN eskirgan")
+        log.error(
+            "BOT_TOKEN Telegram tomonidan rad etildi (401 Unauthorized).\n"
+            "Token @BotFather da qayta yaratilgan yoki bekor qilingan.\n"
+            "Yechim: @BotFather → /mybots → @qiyas_ovoz_bot → API Token → yangi token;\n"
+            "keyin Railway → Variables → BOT_TOKEN ni yangilang (server o'zi qayta ishga tushadi)."
+        )
 
-    runner = web.AppRunner(build_webhook_app(bot, dp, me.username or "bot"), access_log=None)
+    runner = web.AppRunner(build_webhook_app(bot, dp, username), access_log=None)
     await runner.setup()
     await web.TCPSite(runner, HOST, PORT).start()
-    log.info("Server %s:%s da tinglayapti (bot: @%s)", HOST, PORT, me.username)
+    log.info("Server %s:%s da tinglayapti (bot: @%s)", HOST, PORT, username)
 
     try:
         await _wait_for_stop()
